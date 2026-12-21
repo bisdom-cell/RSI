@@ -1,0 +1,16 @@
+[project]
+name = "rsi-news"
+version = "0.1.0"
+description = "RSI 数字人 · 资讯收集智能体原型（本地模型）"
+requires-python = ">=3.9"
+dependencies = []          # 只用标准库；模型通过 Ollama 本地 HTTP 接口调用
+
+[project.scripts]
+rsi-news = "rsi_news.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["rsi_news"]

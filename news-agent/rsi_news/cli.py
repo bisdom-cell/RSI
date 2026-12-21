@@ -1,0 +1,93 @@
+"""命令行入口：run / feedback / stats / export。"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+
+from .config import load_config
+from .evaluate import Evaluator
+from .llm import LLMUnavailable, make_llm
+from .pipeline import run
+from .store import Store
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="rsi-news", description="RSI 数字人 · 资讯收集智能体")
+    ap.add_argument("-c", "--config", default="config.toml")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="抓取并生成今日简报")
+    r.add_argument("--fake-llm", action="store_true", help="不调用模型，离线跑通流程")
+
+    f = sub.add_parser("feedback", help="给简报或某一条打分（1-5）")
+    f.add_argument("--rating", type=int, required=True, choices=range(1, 6))
+    f.add_argument("--brief", type=int, help="简报编号，默认最新")
+    f.add_argument("--item", type=int, help="简报中的序号；不填表示评价整份简报")
+    f.add_argument("--comment", default="")
+
+    sub.add_parser("stats", help="查看反馈统计与改进建议")
+    im = sub.add_parser("improve", help="根据自评与反馈生成候选提示词，并做新旧 A/B 评估（不会自动生效）")
+    im.add_argument("--n", type=int, default=16, help="评估用的条目数")
+    im.add_argument("--fake-llm", action="store_true")
+    sub.add_parser("approve", help="批准最新的候选提示词")
+    sub.add_parser("rollback", help="回退到上一个提示词版本")
+    e = sub.add_parser("export", help="导出反馈信号为 JSONL")
+    e.add_argument("--out", default="data/signals.jsonl")
+
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    cfg = load_config(a.config)
+
+    if a.cmd == "run":
+        if a.fake_llm:  # 模拟运行用独立的库和目录，不污染正式的去重历史和反馈数据
+            cfg.llm["backend"] = "fake"
+            cfg.db_path = cfg.db_path.with_name(cfg.db_path.stem + ".fake.db")
+            cfg.brief_dir = cfg.brief_dir / "fake"
+        try:
+            path = run(cfg, make_llm(cfg.llm))
+        except LLMUnavailable as e:
+            print(f"\n[错误] {e}")
+            return 2
+        print(f"\n简报：{path}")
+        return 0
+
+    if a.cmd in ("approve", "rollback"):
+        from . import improve
+        try:
+            ver = improve.approve(cfg) if a.cmd == "approve" else improve.rollback(cfg)
+        except ValueError as e:
+            print(f"[提示] {e}")
+            return 1
+        print(f"当前摘要提示词版本：{ver}")
+        return 0
+
+    ev = Evaluator(Store(cfg.db_path))
+    if a.cmd == "improve":
+        from . import improve
+        from .llm import preflight
+        if a.fake_llm:
+            cfg.llm["backend"] = "fake"
+        llm = make_llm(cfg.llm)
+        try:
+            preflight(llm)
+            report = improve.propose(ev.store, llm, cfg, a.n)
+        except (ValueError, LLMUnavailable) as e:
+            print(f"[提示] {e}")
+            return 1
+        print(report.read_text(encoding="utf-8").split("## 改动说明")[0])
+        print(f"完整报告：{report}")
+        return 0
+    if a.cmd == "feedback":
+        fid = ev.record_feedback(a.rating, a.brief, a.item, a.comment)
+        print(f"已记录反馈 #{fid}")
+    elif a.cmd == "stats":
+        print(json.dumps(ev.stats(), ensure_ascii=False, indent=2))
+        print("\n建议：")
+        for s in ev.suggest():
+            print(" -", s)
+    elif a.cmd == "export":
+        n = ev.export_signals(Path(a.out))
+        print(f"导出 {n} 条到 {a.out}")
+    return 0

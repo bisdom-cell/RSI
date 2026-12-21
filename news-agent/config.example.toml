@@ -1,0 +1,216 @@
+# RSI 资讯收集智能体配置。复制为 config.toml 后按需修改。
+
+[llm]
+backend = "ollama"                 # ollama | openai（LM Studio / vllm-metal / mlx 等 OpenAI 兼容服务）| fake（离线自测）
+base_url = "http://localhost:11434"  # openai 后端填到 /v1，例如 http://127.0.0.1:1234/v1
+model = "qwen3.5:9b"               # 适合 16G M4 的主力模型（Q4 约 6-7GB），可换成任意本地模型
+temperature = 0.2
+timeout = 180
+think = false                      # 对 qwen3.5 等"思考型"模型关闭思考，提速；仅 ollama 后端使用
+
+[profile]
+# 用来给资讯打相关度分，相当于数字人的"兴趣画像"。
+interests = ["大语言模型", "智能体 Agent", "递归自我改进", "模型评估", "世界模型与具身智能",
+             "知识图谱与本体", "本地推理与部署", "AI 行业动态"]
+language = "中文"
+
+[pipeline]
+lookback_hours = 72        # 只收这段时间内发布的条目（有跨天去重，放宽不会重复；博客更新慢，太短会漏）
+max_items_per_source = 30
+max_items_to_summarize = 120  # 每天最多交给模型摘要的条目数（M4 上 qwen3.5:9b 实测约 1.3 秒/条）
+top_k_in_brief = 15           # 简报里"精选资讯"的条数
+top_k_papers = 5              # 简报里"论文精选"的条数（arXiv 单独成节，不与新闻抢名额）
+dedup_title_threshold = 0.85  # 标题相似度阈值（字符三元组 Jaccard）
+self_critique = true          # 生成简报后让模型自评一次，写入数据库
+notify = true                 # macOS：生成后弹系统通知
+open_brief = false            # macOS：生成后自动用默认程序打开简报
+
+[storage]
+db_path = "data/rsi_news.db"
+brief_dir = "briefs"
+
+# ---- 来源 ----
+# 以下来源取自你现有 OpenClaw 的 jobs（arxiv_monitor、rss_blogs、ai_leaders_blogs、hn_watcher）
+# 和 rss_monitor/feeds.json。type = "rss"（RSS/Atom 均可）或 "arxiv"。
+# weight 越高越优先；enabled = false 可临时关闭。
+
+# == 论文 ==
+[[sources]]
+name = "arXiv（OpenClaw 关键词）"
+type = "arxiv"
+weight = 1.0
+lookback_hours = 96     # arXiv 周末和节假日不发新论文，时间窗放宽到 4 天
+query = 'ti:LLM OR ti:"Large Language Model" OR ti:"AI Agent" OR ti:"LLM Agent" OR ti:Agentic OR ti:"Tool Use" OR ti:"Function Calling" OR ti:"LLM-as-a-Judge" OR ti:Hallucination OR ti:"Model Context Protocol" OR ti:"Agent Memory" OR ti:"Prompt Injection" OR ti:"Test-Time Scaling" OR ti:"Test-Time Compute" OR ti:RAG OR ti:RLHF OR ti:"Self-Improving" OR ti:"Self-Improvement" OR ti:"World Model" OR ti:"World Models" OR ti:JEPA OR ti:Embodied OR ti:"Vision-Language-Action" OR ti:"Robot Foundation Model" OR ti:Ontology OR ti:"Knowledge Graph" OR ti:"Neuro-Symbolic"'
+
+# == AI 工程与研究博客（OpenClaw rss_blogs）==
+[[sources]]
+name = "Lil'Log"
+type = "rss"
+url = "https://lilianweng.github.io/index.xml"
+weight = 1.4
+[[sources]]
+name = "Simon Willison"
+type = "rss"
+url = "https://simonwillison.net/atom/everything/"
+weight = 1.1
+[[sources]]
+name = "Latent Space"
+type = "rss"
+url = "https://www.latent.space/feed"
+weight = 1.2
+[[sources]]
+name = "LangChain Blog"
+type = "rss"
+url = "https://blog.langchain.dev/feed/"
+weight = 1.0
+enabled = false         # feed 已 404（OpenClaw 也已移除）
+[[sources]]
+name = "MCP Blog"
+type = "rss"
+url = "https://blog.modelcontextprotocol.io/index.xml"
+weight = 1.1
+[[sources]]
+name = "Hamel Husain"
+type = "rss"
+url = "https://hamel.dev/index.xml"
+weight = 1.2
+[[sources]]
+name = "Chip Huyen"
+type = "rss"
+url = "https://huyenchip.com/feed.xml"
+weight = 1.2
+[[sources]]
+name = "科学空间（苏剑林）"
+type = "rss"
+url = "https://spaces.ac.cn/feed"
+weight = 1.3
+[[sources]]
+name = "DeepMind Blog"
+type = "rss"
+url = "https://deepmind.google/blog/rss.xml"
+weight = 1.3
+[[sources]]
+name = "IEEE Spectrum Robotics"
+type = "rss"
+url = "https://spectrum.ieee.org/feeds/topic/robotics.rss"
+weight = 0.9
+
+# == AI 领袖博客（OpenClaw ai_leaders_blogs）==
+[[sources]]
+name = "Karpathy"
+type = "rss"
+url = "https://karpathy.bearblog.dev/feed/"
+weight = 1.5
+[[sources]]
+name = "Hugging Face Blog"
+type = "rss"
+url = "https://huggingface.co/blog/feed.xml"
+weight = 1.2
+[[sources]]
+name = "Interconnects"
+type = "rss"
+url = "https://www.interconnects.ai/feed"
+weight = 1.3
+[[sources]]
+name = "Sebastian Raschka"
+type = "rss"
+url = "https://magazine.sebastianraschka.com/feed"
+weight = 1.3
+[[sources]]
+name = "Import AI"
+type = "rss"
+url = "https://importai.substack.com/feed"
+weight = 1.2
+[[sources]]
+name = "Eugene Yan"
+type = "rss"
+url = "https://eugeneyan.com/rss/"
+weight = 1.1
+[[sources]]
+name = "The Gradient"
+type = "rss"
+url = "https://thegradient.pub/rss/"
+weight = 1.0
+[[sources]]
+name = "Zvi Mowshowitz"
+type = "rss"
+url = "https://thezvi.substack.com/feed"
+weight = 0.9
+[[sources]]
+name = "AI Snake Oil"
+type = "rss"
+url = "https://www.aisnakeoil.com/feed"
+weight = 1.0
+[[sources]]
+name = "One Useful Thing"
+type = "rss"
+url = "https://www.oneusefulthing.org/feed"
+weight = 1.0
+[[sources]]
+name = "Gary Marcus"
+type = "rss"
+url = "https://garymarcus.substack.com/feed"
+weight = 0.8
+
+# == 科技综合（OpenClaw hn_watcher + rss_monitor）==
+[[sources]]
+name = "Hacker News 首页"
+type = "rss"
+url = "https://hnrss.org/frontpage"
+weight = 0.8
+[[sources]]
+name = "阮一峰的网络日志"
+type = "rss"
+url = "https://www.ruanyifeng.com/blog/atom.xml"
+weight = 0.9
+[[sources]]
+name = "少数派"
+type = "rss"
+url = "https://sspai.com/feed"
+weight = 0.6
+[[sources]]
+name = "36氪"
+type = "rss"
+url = "https://36kr.com/feed"
+weight = 0.6
+enabled = false         # 返回反爬网页而不是 RSS（OpenClaw 缓存里也是如此）
+[[sources]]
+name = "The Verge"
+type = "rss"
+url = "https://www.theverge.com/rss/index.xml"
+weight = 0.6
+
+# == 财经宏观（OpenClaw finance_news，默认关闭；想纳入"预测趋势"时打开）==
+[[sources]]
+name = "BBC Business"
+type = "rss"
+url = "https://feeds.bbci.co.uk/news/business/rss.xml"
+enabled = false
+[[sources]]
+name = "Federal Reserve"
+type = "rss"
+url = "https://www.federalreserve.gov/feeds/press_all.xml"
+enabled = false
+[[sources]]
+name = "ECB"
+type = "rss"
+url = "https://www.ecb.europa.eu/rss/press.xml"
+enabled = false
+[[sources]]
+name = "BIS 央行演讲"
+type = "rss"
+url = "https://www.bis.org/doclist/cbspeeches.rss"
+enabled = false
+[[sources]]
+name = "FT"
+type = "rss"
+url = "https://www.ft.com/rss/home"
+enabled = false
+[[sources]]
+name = "SCMP"
+type = "rss"
+url = "https://www.scmp.com/rss/5/feed"
+enabled = false
+
+# 尚未接入（需要非 RSS 的抓取器，放到下一版）：HF Daily Papers、GitHub Trending、
+# OpenReview、Semantic Scholar、Papers with Code、ACL Anthology、Bluesky / X 上的 AI 领袖。

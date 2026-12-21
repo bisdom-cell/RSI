@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# 本地配置与密钥（只提交 config.example.toml）
+config.toml
+*.local.toml
+.env
+.env.*
+*.key
+*.pem
+secrets/
+
+# 运行产物与个人数据：数据库、简报、反馈、提示词版本、日志
+data/
+briefs/
+*.db
+*.sqlite
+*.sqlite3
+*.jsonl
+*.log
+
+# 系统文件
+.DS_Store
