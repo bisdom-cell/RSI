@@ -67,6 +67,11 @@ class ParseTest(unittest.TestCase):
                           "OpenAI paused it\n") + guard
         self.assertEqual(shadow.ungrounded_entities(out, with_src), ["Anthropic"])
 
+    def test_plain_capitalized_words_not_entities(self):
+        prompt = "模板\n\n---\n\n论文标题: Self-Supervised RL\n" 
+        out = "利用 Data 与 Trajectories 做 Learning，参考 LangChain 与 Google 的 GPT-4 和 HTML"
+        self.assertEqual(shadow.ungrounded_entities(out, prompt), ["GPT-4", "Google", "LangChain"])
+
     def test_ungrounded(self):
         prompt = TEMPLATE + "论文标题: X\n论文摘要:\n准确率提升 12.5%\n"
         u = shadow.ungrounded("提升 12.5% 且延迟降低 37% 见 https://ex.com/a", prompt)

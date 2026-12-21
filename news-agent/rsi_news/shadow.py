@@ -345,7 +345,11 @@ CN_ENTITIES = {
     "斯坦福": ["stanford"], "麻省理工": ["mit"], "伯克利": ["berkeley"], "卡内基梅隆": ["carnegie mellon", "cmu"],
 }
 GENERIC_LATIN = {"ai", "agi", "llm", "llms", "api", "apis", "ml", "nlp", "gpu", "gpus", "cpu", "sota", "rl",
-                 "rag", "kb", "ok", "vs", "id", "ui", "ux", "url", "http", "https", "json", "sdk", "cli"}
+                 "rag", "kb", "ok", "vs", "id", "ui", "ux", "url", "http", "https", "json", "sdk", "cli",
+                 "html", "css", "sql", "ide", "saas", "mvp", "unix", "os", "io", "faq", "pdf", "csv", "javascript"}
+KNOWN_ORGS = {e for ens in CN_ENTITIES.values() for e in ens if " " not in e and "." not in e} | {
+    "openai", "anthropic", "deepmind", "meta", "xai", "mistral", "deepseek", "moonshot", "zhipu", "cohere",
+    "reuters", "bloomberg", "techcrunch", "verge", "wired", "arxiv", "github", "huggingface"}
 _LATIN = re.compile(r"[A-Za-z][A-Za-z0-9\-.]*[A-Za-z0-9]|[A-Z]")
 
 
@@ -364,7 +368,12 @@ def ungrounded_entities(output: str, prompt: str) -> List[str]:
         lw = w.lower().strip(".-")
         if len(lw) < 2 or lw in GENERIC_LATIN or lw in allowed:
             continue
-        if not (w[0].isupper() or any(c.isdigit() for c in w)):
+        # 只看像专名的词：驼峰（OpenAI、LangChain）、含数字（GPT-4）、全大写缩写，或已知机构名；
+        # 首字母大写的普通英文词（Data、Learning）多是 9B 夹带的英文术语，不算编造主体
+        core = w.strip(".-")
+        camel = any(c.isupper() for c in core[1:]) and not core.isupper()
+        acronym = core.isupper() and len(core) >= 2
+        if not (camel or acronym or any(c.isdigit() for c in core) or lw in KNOWN_ORGS):
             continue
         if lw in src_low:
             continue
