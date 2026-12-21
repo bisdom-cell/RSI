@@ -295,9 +295,14 @@ def parse_fields(text: str) -> dict:
             continue
         if s.startswith("⭐") or s.startswith("★"):
             labeled = re.match(r"^[⭐★]\ufe0f?\s*(评级|评分)\s*[:：]?(.*)", s)
-            if labeled or (cur != "align" and "rating" not in buf):
+            if labeled:  # 带标签的评级行是字段头，覆盖之前按位置猜的无标签星串
                 cur = "rating"
-                buf.setdefault(cur, []).append(labeled.group(2) if labeled else s)
+                buf[cur] = [labeled.group(2)]
+                continue
+            # 无标签的星串只在 🎯 之后或开头才当评级；💡 里模型复述"按评级调长度"的星串不算
+            if cur in (None, "practice") and "rating" not in buf:
+                cur = "rating"
+                buf.setdefault(cur, []).append(s)
                 continue
         if cur:
             buf.setdefault(cur, []).append(raw.strip())
@@ -313,9 +318,62 @@ def parse_fields(text: str) -> dict:
     }
 
 
-def prompt_input(prompt: str) -> str:
+def split_prompt(prompt: str):
+    """(模板, 原文输入)。原文输入是从“xx标题:”到反幻觉守卫之前；找不到标题行时整段都算模板。"""
     m = _INPUT_START.search(prompt)
-    return prompt[m.start():] if m else prompt
+    if not m:
+        return prompt, ""
+    rest = prompt[m.start():]
+    g = rest.find("⚠️ 反幻觉守卫")
+    if g < 0:
+        g = rest.find("反幻觉守卫")
+    return prompt[:m.start()] + (rest[g:] if g >= 0 else ""), (rest[:g] if g >= 0 else rest)
+
+
+def prompt_input(prompt: str) -> str:
+    return split_prompt(prompt)[1] or prompt
+
+
+# 常见机构/媒体的中文名与其英文写法；输出写了中文名而原文两种写法都没有，算原文没有的专名
+CN_ENTITIES = {
+    "路透社": ["reuters"], "路透": ["reuters"], "彭博": ["bloomberg"], "美联社": ["associated press", "apnews"],
+    "华尔街日报": ["wall street journal", "wsj"], "纽约时报": ["new york times", "nytimes"],
+    "金融时报": ["financial times", "ft.com"], "卫报": ["guardian"], "英国广播公司": ["bbc"],
+    "谷歌": ["google"], "微软": ["microsoft"], "苹果公司": ["apple"], "英伟达": ["nvidia"],
+    "亚马逊": ["amazon"], "脸书": ["facebook", "meta"], "特斯拉": ["tesla"], "字节跳动": ["bytedance"],
+    "阿里巴巴": ["alibaba"], "腾讯": ["tencent"], "百度": ["baidu"], "华为": ["huawei"],
+    "斯坦福": ["stanford"], "麻省理工": ["mit"], "伯克利": ["berkeley"], "卡内基梅隆": ["carnegie mellon", "cmu"],
+}
+GENERIC_LATIN = {"ai", "agi", "llm", "llms", "api", "apis", "ml", "nlp", "gpu", "gpus", "cpu", "sota", "rl",
+                 "rag", "kb", "ok", "vs", "id", "ui", "ux", "url", "http", "https", "json", "sdk", "cli"}
+_LATIN = re.compile(r"[A-Za-z][A-Za-z0-9\-.]*[A-Za-z0-9]|[A-Z]")
+
+
+def ungrounded_entities(output: str, prompt: str) -> List[str]:
+    """输出里出现、但原文输入里没有的专名（英文专名 + 常见机构中文名）。
+
+    允许来源：原文输入全部内容 + 模板里非“严禁”行的词（项目术语如 OpenClaw）。
+    模板里“严禁推断 Hugging Face / OpenAI / GitHub…”这类行不算来源，否则会把禁止编造的名字当成已给出。
+    """
+    template, src = split_prompt(prompt)
+    allowed_text = src + "\n" + "\n".join(l for l in template.splitlines() if "严禁" not in l and "禁字面" not in l)
+    allowed = {w.lower() for w in _LATIN.findall(allowed_text)}
+    src_low = src.lower()
+    found = set()
+    for w in _LATIN.findall(output):
+        lw = w.lower().strip(".-")
+        if len(lw) < 2 or lw in GENERIC_LATIN or lw in allowed:
+            continue
+        if not (w[0].isupper() or any(c.isdigit() for c in w)):
+            continue
+        if lw in src_low:
+            continue
+        found.add(w.strip(".-"))
+    for cn, ens in CN_ENTITIES.items():
+        if cn in output and cn not in src and not any(e in src_low for e in ens):
+            found.add(cn)
+    found = {f for f in found if not any(f != g and f in g for g in found)}  # “路透”与“路透社”只留长的
+    return sorted(found)
 
 
 def source_title(prompt: str) -> str:
@@ -351,6 +409,8 @@ class Tally:
         self.fields_full_doubao = 0
         self.ungrounded_local = 0
         self.ungrounded_doubao = 0
+        self.entities_local = 0
+        self.entities_doubao = 0
         self.think_leak = 0
         self.chars_local = 0
         self.chars_doubao = 0
@@ -375,6 +435,8 @@ class Tally:
         ug_d, ug_l = ungrounded(d["_text"], prompt), ungrounded(loc.get("_text", ""), prompt)
         self.ungrounded_doubao += len(ug_d["numbers"]) + len(ug_d["urls"])
         self.ungrounded_local += len(ug_l["numbers"]) + len(ug_l["urls"])
+        self.entities_doubao += len(d.get("_entities", []))
+        self.entities_local += len(loc.get("_entities", []))
 
     def merge(self, o: "Tally"):
         for k, v in vars(o).items():
@@ -389,6 +451,7 @@ def collect(data_dir: Path, exclude_dates=DEFAULT_EXCLUDE_DATES, include_fallbac
     """返回 (按 (日期, 任务) 的 Tally, 分歧样例, 统计说明)。"""
     tallies: Dict[tuple, Tally] = defaultdict(Tally)
     disagreements, notes = [], defaultdict(int)
+    entity_cases = []
     for path in iter_run_files(data_dir):
         run = json.loads(path.read_text(encoding="utf-8"))
         if run["run_date"] in exclude_dates:
@@ -412,6 +475,12 @@ def collect(data_dir: Path, exclude_dates=DEFAULT_EXCLUDE_DATES, include_fallbac
             loc = parse_fields(text) if text else {"rating": 0, "align": 0, "missing": FIELDS}
             loc["_text"] = text
             loc["ok"] = bool(text) and loc["rating"] > 0
+            d["_entities"] = ungrounded_entities(it["doubao"], it["prompt"])
+            loc["_entities"] = ungrounded_entities(text, it["prompt"]) if text else []
+            if d["_entities"] or loc["_entities"]:
+                entity_cases.append({"date": run["run_date"], "job": run["job"], "idx": it["idx"],
+                                     "title": source_title(it["prompt"])[:60],
+                                     "doubao": d["_entities"], "local": loc["_entities"]})
             tallies[(run["run_date"], run["job"])].add(d, loc, it["prompt"], loc_meta)
             if abs(d["rating"] - loc["rating"]) >= 2 or (d["rating"] >= 4) != (loc["rating"] >= 4):
                 disagreements.append({
@@ -420,7 +489,7 @@ def collect(data_dir: Path, exclude_dates=DEFAULT_EXCLUDE_DATES, include_fallbac
                     "doubao": d["rating"], "local": loc["rating"],
                     "doubao_align": d["align"], "local_align": loc["align"],
                 })
-    return tallies, disagreements, dict(notes)
+    return tallies, disagreements, dict(notes), entity_cases
 
 
 def consecutive_pass(daily: List[tuple], min_n: int = MIN_DAILY_PAIRS, rate: float = PASS_RATE):
@@ -442,7 +511,7 @@ def consecutive_pass(daily: List[tuple], min_n: int = MIN_DAILY_PAIRS, rate: flo
 
 def render_report(data_dir: Path, exclude_dates=DEFAULT_EXCLUDE_DATES, include_fallback=False,
                   model_hint: str = "") -> str:
-    tallies, dis, notes = collect(data_dir, exclude_dates, include_fallback)
+    tallies, dis, notes, ents = collect(data_dir, exclude_dates, include_fallback)
     days = sorted({d for d, _ in tallies})
     by_day: Dict[str, Tally] = {}
     for day in days:
@@ -476,15 +545,15 @@ def render_report(data_dir: Path, exclude_dates=DEFAULT_EXCLUDE_DATES, include_f
     L.append("")
     L.append("## 按任务（全部日期合计）")
     L.append("")
-    L.append("| 任务 | 条数 | 评级 ±1 | 完全相同 | ≥4 一致 | 平均偏差（本地−Doubao） | 六字段齐全 本地/Doubao | 原文没有的数字和链接 本地/Doubao | 字数比 本地/Doubao | 思考过程外泄 |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| 任务 | 条数 | 评级 ±1 | 完全相同 | ≥4 一致 | 平均偏差（本地−Doubao） | 六字段齐全 本地/Doubao | 原文没有的数字和链接 本地/Doubao | 原文没有的专名 本地/Doubao | 字数比 本地/Doubao | 思考过程外泄 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|")
     for job in JOBS:
         t = Tally()
         for (_, j), v in tallies.items():
             if j == job:
                 t.merge(v)
         if not t.n:
-            L.append(f"| {job} | 0 | — | — | — | — | — | — | — | — |")
+            L.append(f"| {job} | 0 | — | — | — | — | — | — | — | — | — |")
             continue
         scored = t.n - t.local_failed
         bias = (t.r["diff"] / scored) if scored else None
@@ -492,10 +561,23 @@ def render_report(data_dir: Path, exclude_dates=DEFAULT_EXCLUDE_DATES, include_f
                  f"{_pct(_rate(t.r['ge4_same'], t.n))} | {('—' if bias is None else f'{bias:+.2f}')} | "
                  f"{_pct(_rate(t.fields_full_local, t.n))} / {_pct(_rate(t.fields_full_doubao, t.n))} | "
                  f"{t.ungrounded_local / t.n:.2f} / {t.ungrounded_doubao / t.n:.2f} 每条 | "
+                 f"{t.entities_local / t.n:.2f} / {t.entities_doubao / t.n:.2f} 每条 | "
                  f"{(t.chars_local / t.chars_doubao if t.chars_doubao else 0):.2f} | {t.think_leak} |")
     L.append("")
     L.append("「原文没有的数字和链接」：输出中出现、但提示词（含原文摘要）里没有的数字和网址个数，是编造的确定性信号，"
-             "两边都算，看相对高低。")
+             "两边都算，看相对高低。"
+             "「原文没有的专名」：输出里出现、但原文输入里没有的英文专名和常见机构中文名（如路透社、谷歌），"
+             "抓的是编造主体和来源；模板里“严禁推断 OpenAI…”这类行里的名字不算已给出。")
+    if ents:
+        L.append("")
+        L.append(f"## 原文没有的专名样例（共 {len(ents)} 条，列前 20）")
+        L.append("")
+        L.append("| 日期 | 任务 | 原文标题 | 本地 | Doubao |")
+        L.append("|---|---|---|---|---|")
+        ents.sort(key=lambda x: (-len(x["local"]), x["date"]))
+        for x in ents[:20]:
+            L.append(f"| {x['date']} | {x['job']} | {x['title'].replace('|', '/')} | "
+                     f"{'、'.join(x['local']) or '—'} | {'、'.join(x['doubao']) or '—'} |")
     if dis:
         L.append("")
         L.append(f"## 评级分歧样例（相差 ≥2 星或跨 4 星门槛，共 {len(dis)} 条，列前 20）")

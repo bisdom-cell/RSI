@@ -47,6 +47,26 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(p["rating"], 4)
         self.assertIn("align", p["missing"])
 
+    def test_stars_inside_insight_not_taken_as_rating(self):
+        t = ("📌 中文标题: x\n🔑 核心要点:\n- a\n💡 技术深度解读:\n⭐⭐⭐\n基于标题推断……\n"
+             "🎯 实践启发:\n- b\n⭐ 评级: ⭐⭐⭐⭐ / 推荐场景: y\n🎚️ 项目对齐度: ⭐⭐ / z")
+        p = shadow.parse_fields(t)
+        self.assertEqual((p["rating"], p["align"], p["missing"]), (4, 2, []))
+
+    def test_unlabeled_rating_after_practice(self):
+        p = shadow.parse_fields("🎯 实践启发:\n- b\n⭐⭐⭐ / 推荐场景: y\n🎚️ 项目对齐度: ⭐ / z")
+        self.assertEqual((p["rating"], p["align"]), (3, 1))
+
+    def test_ungrounded_entities(self):
+        tpl = ("你是分析师 (兼 OpenClaw 项目对齐评估师)。\n- 严禁推断 Hugging Face / OpenAI / GitHub 等平台的内部状态\n\n---\n\n")
+        guard = "\n\n⚠️ 反幻觉守卫:\n- 严禁虚构 Anthropic\n"
+        bare = tpl + "原文标题: Unexpected goal drift during use of an internal model\n" + guard
+        out = "OpenAI 暂停实验，被路透社报道，对 OpenClaw 的 AI 控制平面有启发，Anthropic 也提过"
+        self.assertEqual(shadow.ungrounded_entities(out, bare), ["Anthropic", "OpenAI", "路透社"])
+        with_src = tpl + ("原文标题: Unexpected goal drift\n摘要: Article URL: https://www.reuters.com/x "
+                          "OpenAI paused it\n") + guard
+        self.assertEqual(shadow.ungrounded_entities(out, with_src), ["Anthropic"])
+
     def test_ungrounded(self):
         prompt = TEMPLATE + "论文标题: X\n论文摘要:\n准确率提升 12.5%\n"
         u = shadow.ungrounded("提升 12.5% 且延迟降低 37% 见 https://ex.com/a", prompt)
@@ -140,7 +160,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(n, 7 * 12)
         self.assertEqual(shadow.replay(self.data, "u", "m", generate=fake, check=None), 0)
 
-        tallies, dis, notes = shadow.collect(self.data)
+        tallies, dis, notes, _ = shadow.collect(self.data)
         self.assertNotIn(("2026-12-21", "arxiv_monitor"), tallies)
         self.assertEqual(notes["排除日期 2026-12-21 的轮次"], 1)
         t = tallies[("2026-12-22", "arxiv_monitor")]
