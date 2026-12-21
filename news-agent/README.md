@@ -73,6 +73,25 @@ python3 -m rsi_news rollback     # 随时回退到上一版
 - 来源（25 个启用）取自现有 OpenClaw：arxiv_monitor 的关键词检索，rss_blogs、ai_leaders_blogs、hn_watcher 的 feed，以及 rss_monitor/feeds.json。财经类 6 个、失效的 LangChain 和 36氪默认关闭。HF Daily Papers、GitHub Trending、OpenReview 等不是 RSS，下一版再接。
 - 模型后端：默认 Ollama；也支持 `backend = "openai"`，接 LM Studio、vllm-metal、mlx_lm.server 等 OpenAI 兼容的本地服务。
 
+## 四之二、本地模型对 Doubao 的影子对比评测
+
+迁移 openclaw 采集任务（arxiv_monitor、rss_blogs、ai_leaders_blogs、run_hn_fixed）之前，先确认本地模型的评级与 openclaw 现用的 Doubao 一致。
+
+- 输入：openclaw 每轮运行会把发给模型的提示词留在 `~/.openclaw/jobs/<任务>/cache/llm_single_prompt_<序号>.txt`，Doubao 的输出在同目录 `llm_results.jsonl`。`snapshot` 只读取这两样，复制到 `data/shadow/runs/`，不写、不删 openclaw 的任何文件。缓存每轮会被覆盖，所以要定时取。
+- 本地模型：同一份提示词原样发给 Ollama，生成参数与 openclaw 一致（max_tokens 2500，temperature 0.3），关闭思考。
+- 对比全部用确定性规则，不让本地模型给自己打分：从两边输出里解析 ⭐ 评级和 🎚️ 对齐度，算相差 1 星以内的比例（通过标准）、完全相同的比例、是否同在 4 星以上（下游深度分析和机会雷达的门槛）；另外统计六字段是否齐全、输出里出现但原文没有的数字和链接、字数比。
+- 通过标准：评级 ±1 一致率 ≥ 80%，连续 5 天。单日少于 10 条记为样本不足。2026-12-21（openclaw 远程模型大面积失败）默认排除；某轮运行时间窗内 adapter 日志出现降级记录的，Doubao 输出可能来自后备模型，也默认排除。
+
+```bash
+python3 -m rsi_news.shadow snapshot
+python3 -m rsi_news.shadow replay --limit 5
+python3 -m rsi_news.shadow status
+python3 -m rsi_news.shadow report
+bash scripts/install_shadow.sh
+```
+
+`install_shadow.sh` 装一个每 30 分钟运行的 launchd 任务（先快照，再补跑最多 20 条），日志在 `data/shadow/shadow.log`。报告写在 `data/shadow/report.md`。`data/` 含提示词和模型输出，不入库。
+
 ## 五、结构
 
 ```
@@ -83,6 +102,7 @@ rsi_news/
   prompts.py   全部提示词，带 PROMPT_VERSION（自我改进时最先改的就是这里）
   pipeline.py  抓取 → 去重 → 粗排 → 模型摘要打分 → 精排 → 要点与趋势 → 简报 → 自评
   evaluate.py  自我评估接口：人类反馈、模型自评、统计、建议、JSONL 导出
+  shadow.py    本地模型对 Doubao 的影子对比评测：只读快照 openclaw 缓存、补跑、确定性对比
   store.py     SQLite：items / briefs / brief_items / feedback / self_evals
 ```
 
