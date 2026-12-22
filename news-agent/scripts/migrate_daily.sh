@@ -1,12 +1,23 @@
 #!/bin/bash
 # 把每日简报从旧目录搬到本目录：复制配置、数据库、提示词、往期简报，再把定时任务指过来。
 # 用法：bash scripts/migrate_daily.sh [旧目录]。不填旧目录时，从现有定时任务里读。
-# 旧目录只读不改。退回：在旧目录里运行 bash scripts/install_daily.sh
+# 旧目录只读不改。退回：在旧目录里运行 bash scripts/install_daily.sh，再回本目录运行 bash scripts/install_web.sh
 set -euo pipefail
 NEW="$(cd "$(dirname "$0")/.." && pwd -P)"
 PLIST="$HOME/Library/LaunchAgents/local.rsi.news.plist"
 
 plist_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$PLIST" 2>/dev/null || true; }
+
+# 网页入口若已安装，让它也读本目录，否则看不到新简报，打分和批准还会写进旧库
+move_web() {
+  local WEB="$HOME/Library/LaunchAgents/local.rsi.web.plist" PORT
+  [[ -f "${WEB}" ]] || return 0
+  PORT="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:7" "${WEB}" 2>/dev/null || true)"
+  echo "网页入口改读本目录："
+  if ! bash "${NEW}/scripts/install_web.sh" "${NEW}/config.toml" "${PORT:-8787}"; then
+    echo "简报已搬好，但网页入口没有切换成功。请再运行一次：bash scripts/migrate_daily.sh"; exit 1
+  fi
+}
 
 OLD="${1:-$(plist_get WorkingDirectory)}"
 if [[ -z "${OLD}" || ! -d "${OLD}" ]]; then echo "找不到旧目录，请写明：bash scripts/migrate_daily.sh 旧目录"; exit 1; fi
@@ -14,7 +25,7 @@ OLD="$(cd "${OLD}" && pwd -P)"
 HOUR="$(plist_get StartCalendarInterval:Hour)"
 MIN="$(plist_get StartCalendarInterval:Minute)"
 echo "现在从这里运行：${OLD}"
-if [[ "${OLD}" == "${NEW}" ]]; then echo "定时任务已经指向本目录，不用搬"; exit 0; fi
+if [[ "${OLD}" == "${NEW}" ]]; then echo "定时任务已经指向本目录，不用搬"; move_web; exit 0; fi
 
 # 先检查再动手，任何一项不满足都不留下半成品
 [[ -f "${OLD}/data/rsi_news.db" ]] || { echo "旧目录里没有 data/rsi_news.db，停止"; exit 1; }
@@ -60,4 +71,5 @@ from rsi_news.improve import load_active
 print("摘要提示词版本：" + load_active(load_config("config.toml").db_path)[0])
 PY
 bash scripts/install_daily.sh "${HOUR:-7}" "${MIN:-0}"
+move_web
 echo "搬迁完成：${OLD} 原样保留"
