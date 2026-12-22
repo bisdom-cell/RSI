@@ -13,6 +13,26 @@ from .pipeline import run
 from .store import Store
 
 
+def check_fulltext(cfg, urls: list[str]) -> int:
+    from collections import Counter
+    from .fulltext import enrich
+    from .models import Item
+    from .pipeline import THIN, coarse_select, collect
+    logging.getLogger("rsi_news").setLevel(logging.WARNING)
+    items = [Item("手动", u, u, None) for u in urls] or coarse_select(collect(cfg), cfg.max_items_to_summarize)
+    thin = [i for i in items if len(i.content) < THIN]
+    result = enrich(thin, cfg.fulltext_chars, THIN)
+    for i in thin:
+        why = result[i.url]
+        print(f"{'失败' if why else '成功'}  {i.source}  {i.title[:50]}\n      "
+              + (why[:100] if why else f"{len(i.content)} 字：{i.content[:80]}"))
+    total, good = Counter(i.source for i in thin), Counter(i.source for i in thin if i.fetched)
+    print(f"\n共 {len(items)} 条，缺正文 {len(thin)} 条，补到 {sum(good.values())} 条")
+    for s, n in total.most_common():
+        print(f"  {s}：{good[s]}/{n}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rsi-news", description="RSI 数字人 · 资讯收集智能体")
     ap.add_argument("-c", "--config", default="config.toml")
@@ -20,6 +40,9 @@ def main(argv: list[str] | None = None) -> int:
 
     r = sub.add_parser("run", help="抓取并生成今日简报")
     r.add_argument("--fake-llm", action="store_true", help="不调用模型，离线跑通流程")
+
+    ck = sub.add_parser("check-fulltext", help="试抓缺正文的条目并显示结果，不调模型、不写数据库")
+    ck.add_argument("url", nargs="*", help="只试这几个链接；不填则从各来源里找缺正文的条目")
 
     f = sub.add_parser("feedback", help="给简报或某一条打分（1-5）")
     f.add_argument("--rating", type=int, required=True, choices=range(1, 6))
@@ -52,6 +75,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(f"\n简报：{path}")
         return 0
+
+    if a.cmd == "check-fulltext":
+        return check_fulltext(cfg, a.url)
 
     if a.cmd in ("approve", "rollback"):
         from . import improve

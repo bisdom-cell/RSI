@@ -16,6 +16,7 @@ class Item:
     kind: str = "news"        # news | paper
     lookback: float = 72.0     # 来源时间窗（小时），也决定时效衰减速度
     # 以下由流水线填充
+    fetched: bool = False      # content 是否为抓取链接页面得到的正文
     key: str = ""            # 规范化 URL，去重主键
     id: int | None = None
     summary: str = ""

@@ -34,6 +34,8 @@ class Config:
     top_k_in_brief: int = 12
     top_k_papers: int = 5
     dedup_title_threshold: float = 0.85
+    fetch_fulltext: bool = True         # 缺正文的条目抓链接页面补正文
+    fulltext_chars: int = 3000          # 补来的正文最多交给模型多少字符
     self_critique: bool = True
     notify: bool = True
     open_brief: bool = False
@@ -62,6 +64,8 @@ def load_config(path: str | Path) -> Config:
         top_k_in_brief=int(pipe.get("top_k_in_brief", 12)),
         top_k_papers=int(pipe.get("top_k_papers", 5)),
         dedup_title_threshold=float(pipe.get("dedup_title_threshold", 0.85)),
+        fetch_fulltext=bool(pipe.get("fetch_fulltext", True)),
+        fulltext_chars=int(pipe.get("fulltext_chars", 3000)),
         self_critique=bool(pipe.get("self_critique", True)),
         notify=bool(pipe.get("notify", True)),
         open_brief=bool(pipe.get("open_brief", False)),

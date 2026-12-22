@@ -1,4 +1,4 @@
-"""主流程：抓取 → 去重 → 摘要打分 → 排序 → 生成简报 → 自评。"""
+"""主流程：抓取 → 去重 → 粗排 → 补正文 → 摘要打分 → 排序 → 生成简报 → 自评。"""
 from __future__ import annotations
 
 import logging
@@ -13,6 +13,7 @@ from . import prompts as P
 from .config import Config
 from .dedup import dedup
 from .evaluate import Evaluator
+from .fulltext import enrich
 from .improve import load_active
 from .llm import LLM, parse_json, preflight
 from .models import Item
@@ -76,7 +77,10 @@ def summarize(items: list[Item], llm: LLM, cfg: Config, item_system: str = P.ITE
     for n, it in enumerate(items, 1):
         try:
             content = it.content[:1500]
-            if len(content) < THIN:
+            if it.fetched:
+                body = it.content[:cfg.fulltext_chars].replace("<<<", "").replace(">>>", "")
+                content = P.FETCHED_BODY.format(body=body)
+            elif len(content) < THIN:
                 content += P.THIN_NOTE
             user = P.ITEM_USER.format(source=it.source, title=it.title, content=content)
             try:
@@ -119,6 +123,8 @@ def run(cfg: Config, llm: LLM) -> Path:
     log.info("抓到 %d 条，去重后 %d 条", len(raw), len(fresh))
 
     batch = coarse_select(fresh, cfg.max_items_to_summarize)
+    if cfg.fetch_fulltext:
+        enrich(batch, cfg.fulltext_chars, THIN)
     prompt_ver, item_system = load_active(cfg.db_path)
     log.info("摘要提示词版本 %s", prompt_ver)
     summarize(batch, llm, cfg, item_system)
