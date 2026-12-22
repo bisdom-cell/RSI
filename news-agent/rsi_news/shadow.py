@@ -412,6 +412,7 @@ class Tally:
     def __init__(self):
         self.n = 0
         self.local_failed = 0
+        self.doubao_hist = [0] * 6  # Doubao 评级分布，用来算“永远给同一个星数”的基线
         self.r = {"within1": 0, "exact": 0, "ge4_same": 0, "lost4": 0, "gained4": 0, "diff": 0}
         self.a = {"within1": 0, "exact": 0, "ge4_same": 0, "lost4": 0, "gained4": 0, "diff": 0}
         self.fields_full_local = 0
@@ -426,6 +427,7 @@ class Tally:
 
     def add(self, d: dict, loc: dict, prompt: str, local_meta: dict):
         self.n += 1
+        self.doubao_hist[d["rating"]] += 1
         if not loc.get("ok"):
             self.local_failed += 1
         for key, store in (("rating", self.r), ("align", self.a)):
@@ -452,6 +454,10 @@ class Tally:
             if isinstance(v, dict):
                 for kk, vv in v.items():
                     getattr(self, k)[kk] += vv
+            elif isinstance(v, list):
+                mine = getattr(self, k)
+                for i, vv in enumerate(v):
+                    mine[i] += vv
             else:
                 setattr(self, k, getattr(self, k) + v)
 
@@ -501,6 +507,15 @@ def collect(data_dir: Path, exclude_dates=DEFAULT_EXCLUDE_DATES, include_fallbac
     return tallies, disagreements, dict(notes), entity_cases
 
 
+def constant_baseline(t: "Tally"):
+    """不看内容、每条都给同一个星数时，能拿到的最高 ±1 一致率及对应星数。"""
+    if not t.n:
+        return None, None
+    best = max(range(1, 6), key=lambda c: sum(t.doubao_hist[s] for s in range(1, 6) if abs(s - c) <= 1))
+    hit = sum(t.doubao_hist[s] for s in range(1, 6) if abs(s - best) <= 1)
+    return hit / t.n, best
+
+
 def consecutive_pass(daily: List[tuple], min_n: int = MIN_DAILY_PAIRS, rate: float = PASS_RATE):
     """daily: [(日期, n, 一致率)] 按日期排序。样本不足的日子不计数也不打断。"""
     streak, best, verdicts = 0, 0, {}
@@ -540,13 +555,17 @@ def render_report(data_dir: Path, exclude_dates=DEFAULT_EXCLUDE_DATES, include_f
     L.append("")
     L.append("## 每日（四个任务合计）")
     L.append("")
-    L.append("| 日期 | 条数 | 评级 ±1 一致 | 评级完全相同 | ≥4 星判断一致 | Doubao≥4 而本地<4 | 本地≥4 而 Doubao<4 | 对齐度 ±1 | 对齐度 ≥4 一致 | 本地失败 | 判定 |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| 日期 | 条数 | 评级 ±1 一致 | 评级完全相同 | ≥4 星判断一致 | Doubao≥4 而本地<4 | 本地≥4 而 Doubao<4 | 对齐度 ±1 | 对齐度 ≥4 一致 | 本地失败 | 常数基线 ±1 | 判定 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for day, t in by_day.items():
         L.append(f"| {day} | {t.n} | {_pct(_rate(t.r['within1'], t.n))} | {_pct(_rate(t.r['exact'], t.n))} | "
                  f"{_pct(_rate(t.r['ge4_same'], t.n))} | {t.r['lost4']} | {t.r['gained4']} | "
                  f"{_pct(_rate(t.a['within1'], t.n))} | {_pct(_rate(t.a['ge4_same'], t.n))} | "
-                 f"{t.local_failed} | {verdict[day]} |")
+                 f"{t.local_failed} | {_pct(constant_baseline(t)[0])}（全给 {constant_baseline(t)[1]} 星） | "
+                 f"{verdict[day]} |")
+    L.append("")
+    L.append("「常数基线」：不看内容、每条都给同一个星数时能拿到的最高 ±1 一致率。Doubao 的评级集中在 2–4 星时，"
+             "这个基线本身就很高；本地模型的 ±1 一致率只有明显高于它，才说明它真的在读内容。")
     L.append("")
     L.append("「评级 ±1 一致」决定通过与否；「完全相同」和「≥4 星判断一致」只观察，不卡通过。"
              "下游深度分析与机会雷达以 4 星为门槛，「Doubao≥4 而本地<4」的条目切换后可能从下游消失。"
