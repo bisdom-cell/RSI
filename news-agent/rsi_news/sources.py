@@ -102,6 +102,18 @@ def _text(el, path: str) -> str:
     return (x.text or "").strip() if x is not None and x.text else ""
 
 
+CONTENT_ENCODED = "{http://purl.org/rss/1.0/modules/content/}encoded"
+_HNRSS = re.compile(r"\s*(?:Article URL|Comments URL):\s*http.*$", re.S)
+
+
+def _best(short: str, full: str) -> str:
+    """摘要太短而 feed 自带全文时用全文（Substack 类来源），省得再去抓网页。"""
+    short = strip_html(short)
+    if len(short) >= 200:
+        return short
+    return max(short, strip_html(full), key=len)
+
+
 def parse_feed(data: bytes, src: SourceCfg) -> list[Item]:
     """同时兼容 RSS 2.0 与 Atom（arXiv API 也是 Atom）。"""
     root = parse_xml(data)
@@ -119,7 +131,7 @@ def parse_feed(data: bytes, src: SourceCfg) -> list[Item]:
                 title=strip_html(_text(e, f"{ATOM}title")),
                 url=link,
                 published=parse_date(_text(e, f"{ATOM}published") or _text(e, f"{ATOM}updated")),
-                content=strip_html(_text(e, f"{ATOM}summary") or _text(e, f"{ATOM}content")),
+                content=_best(_text(e, f"{ATOM}summary"), _text(e, f"{ATOM}content")),
                 authors=[_text(a, f"{ATOM}name") for a in e.findall(f"{ATOM}author")],
                 weight=src.weight,
             ))
@@ -130,12 +142,11 @@ def parse_feed(data: bytes, src: SourceCfg) -> list[Item]:
                 title=strip_html(_text(e, "title")),
                 url=_text(e, "link"),
                 published=parse_date(_text(e, "pubDate")),
-                content=strip_html(_text(e, "description")),
+                content=_best(_text(e, "description"), _text(e, CONTENT_ENCODED)),
                 weight=src.weight,
             ))
     for i in items:
-        if "Comments URL" in i.content or "Article URL" in i.content:   # hnrss 的样板文字
-            i.content = ""
+        i.content = _HNRSS.sub("", i.content)   # 去掉 hnrss 的样板文字，保留 Ask HN 等自带的正文
     return [i for i in items if i.title and i.url]
 
 

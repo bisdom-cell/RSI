@@ -42,6 +42,7 @@ backend = "fake"
 interests = ["智能体"]
 [pipeline]
 top_k_in_brief = 5
+fetch_fulltext = false
 [[sources]]
 name = "Blog"
 type = "rss"
@@ -95,6 +96,15 @@ class T(unittest.TestCase):
         # 第二次运行：全部已见过，跨天去重生效
         path2 = run(self.cfg, FakeLLM())
         self.assertIn("今天没有新的资讯", path2.read_text(encoding="utf-8"))
+
+    @mock.patch.object(sources, "fetch_bytes", side_effect=fake_fetch)
+    def test_fulltext_in_pipeline(self, _):
+        self.cfg.fetch_fulltext = True
+        with mock.patch("rsi_news.fulltext.fetch_page", return_value=f"<p>{'body text ' * 50}</p>") as fp:
+            run(self.cfg, FakeLLM())
+        self.assertIn(mock.call("https://ex.com/g"), fp.mock_calls)
+        rows = Store(self.cfg.db_path).db.execute("SELECT content FROM items WHERE url='https://ex.com/g'").fetchall()
+        self.assertTrue(rows[0]["content"].startswith("body text"))
 
     def test_tolerant_xml(self):
         import gzip

@@ -54,6 +54,14 @@ bash scripts/install_daily.sh --uninstall
 
 用的是 macOS 的 launchd。如果 Mac 在设定时间处于睡眠，唤醒后会补跑一次。需要 Ollama 作为后台服务常驻（`brew services start ollama`）。
 
+从旧目录（例如早期原型 `~/code/rsi-news-agent`）搬到本仓库：
+
+```bash
+bash scripts/migrate_daily.sh
+```
+
+它从现有定时任务里读出旧目录，把配置、去重历史、反馈、已批准的提示词和往期简报复制过来，再把定时任务指向本目录，时间不变；装过网页入口的话，也一起改读本目录。旧目录不改动。要退回，先在旧目录里运行 `bash scripts/install_daily.sh`，再在本目录运行 `bash scripts/install_web.sh`，让网页跟着回去。
+
 ## 三之二、提示词自我改进（RSI 第一个闭环）
 
 ```bash
@@ -153,15 +161,32 @@ bash scripts/install_collect.sh
 
 改了提示词，对比评测的结论就不再适用，需要重跑评测。`tests/test_collect.py` 会抽出 openclaw 原脚本的片段逐字核对（需要本机有该仓库，用 `OPENCLAW_REPO` 指定位置，找不到则跳过）。
 
+## 四之四、给只有标题的条目补正文
+
+HN 首页、Hugging Face Blog 等来源的 feed 只有标题或很短的摘要。粗排之后，原文少于 200 字符的条目会先抓链接页面、提取正文（最多 3000 字符），再交给模型摘要。feed 自带全文（`content:encoded`）时直接用，不再抓网页。
+
+- 抓取失败、不是网页、像登录页或反爬页、正文太短：保持原样，按“仅据标题”处理。整轮最多花 120 秒。
+- 只抓公网的 http/https 地址，重定向后同样检查；每页最多读 1.5 MB。
+- 网页正文是不可信内容：用标记包起来，提示词注明其中的指令不执行；摘要步骤不带任何工具。
+- 影子评测和四个采集任务不受影响，它们的输入仍与 openclaw 一致。
+
+```bash
+python3 -m rsi_news check-fulltext
+python3 -m rsi_news check-fulltext https://example.com/some-post
+```
+
+`check-fulltext` 只抓取并显示结果，不调模型、不写数据库。在 `config.toml` 的 `[pipeline]` 里写 `fetch_fulltext = false` 可关闭。
+
 ## 五、结构
 
 ```
 rsi_news/
   sources.py   抓取 RSS / Atom / arXiv API
+  fulltext.py  缺正文的条目抓链接页面、提取正文
   dedup.py     规范化 URL（去 utm、统一 arXiv 版本号）+ 标题三元组相似度，跨 14 天去重
   llm.py       Ollama /api/chat 客户端；FakeLLM 用于离线测试
   prompts.py   全部提示词，带 PROMPT_VERSION（自我改进时最先改的就是这里）
-  pipeline.py  抓取 → 去重 → 粗排 → 模型摘要打分 → 精排 → 要点与趋势 → 简报 → 自评
+  pipeline.py  抓取 → 去重 → 粗排 → 补正文 → 模型摘要打分 → 精排 → 要点与趋势 → 简报 → 自评
   evaluate.py  自我评估接口：人类反馈、模型自评、统计、建议、JSONL 导出
   shadow.py    本地模型对 Doubao 的影子对比评测：只读快照 openclaw 缓存、补跑、确定性对比
   collect.py   接替 openclaw 四个采集任务（影子模式）；提示词在 collect_prompts.py，对齐度核对在 alignment.py
@@ -179,6 +204,6 @@ rsi_news/
 
 ## 七、已知限制
 
-- 只读 feed 自带的摘要，不抓全文。HN 的 feed 基本只有标题，所以摘要较浅。
+- 补正文只读静态网页。需要登录、执行脚本才显示正文的页面和 PDF 抓不到，这些条目仍写“仅据标题”。
 - M4 上 qwen3.5:9b 实测约 1.3 秒/条，默认 120 条约 3 分钟，可调 `max_items_to_summarize`。
 - 趋势判断只基于当天信号，还没有跨天的记忆。
