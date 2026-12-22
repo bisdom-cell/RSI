@@ -177,6 +177,7 @@ class FlowTest(unittest.TestCase):
         self.assertIn("历史最长 3 天", text)
         self.assertIn("| 2026-12-24 | 12 | 67% |", text)
         self.assertIn("Doubao≥4 而本地<4", text)
+        self.assertIn("100%（全给 3 星）", text)   # Doubao 只给 3、4 星，全给 3 星即 100%
 
     def test_local_failure_counts_against(self):
         ts = datetime(2026, 12, 22, 9).timestamp()
