@@ -1,4 +1,4 @@
-"""命令行入口：run / feedback / stats / export。"""
+"""命令行入口：run / feedback / stats / improve / approve / rollback / export / web。"""
 from __future__ import annotations
 
 import argparse
@@ -36,6 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     e = sub.add_parser("export", help="导出反馈信号为 JSONL")
     e.add_argument("--out", default="data/signals.jsonl")
 
+    w = sub.add_parser("web", help="本机网页：看简报、打分、审批提示词提案（只监听 127.0.0.1）")
+    w.add_argument("--port", type=int, default=8787)
+
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     cfg = load_config(a.config)
@@ -52,6 +55,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(f"\n简报：{path}")
         return 0
+
+    if a.cmd == "web":
+        from .web import serve
+        return serve(cfg, a.port)
 
     if a.cmd in ("approve", "rollback"):
         from . import improve

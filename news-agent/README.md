@@ -68,6 +68,25 @@ python3 -m rsi_news rollback     # 随时回退到上一版
 - 不会自动生效，必须由你运行 approve。每份简报都会记录当时用的提示词版本，所以 `stats` 里能按版本对比评分。
 - 局限：评审和被评的是同一个本地模型，存在自评偏差。样本只有 16 条，噪声不小。
 
+## 三之三、网页入口：看简报、打分、审批
+
+```bash
+bash scripts/install_web.sh
+open http://localhost:8787
+```
+
+- 安装脚本把网页装成常驻服务（登录后自动启动），默认读取每日简报任务正在用的那份 `config.toml`，装完会打印数据来自哪里。要指定别的：`bash scripts/install_web.sh 路径/config.toml 8787`；卸载加 `--uninstall`。临时运行：`python3 -m rsi_news -c config.toml web`。
+- 能做的事：浏览每日简报，给单条或整份打分写评语（再次打分是改掉上一次），查看提示词提案的评分对比和逐行差别，批准或回退。生成提案仍用命令行 `improve`。
+- 更新代码后重跑一次安装脚本，服务才会用上新代码。
+
+**从 Windows 看**：服务只监听 Mac 的 127.0.0.1，局域网里直接打不开，要走 SSH 隧道。在 Windows 终端运行下面这行（换成平时登录用的用户名和地址），保持窗口开着，再用浏览器打开 http://localhost:8787 ：
+
+```
+ssh -N -L 8787:127.0.0.1:8787 用户名@Mac地址
+```
+
+**安全约束**（`web.py` 属于固定内核，自我改进不能改它）：不提供改监听地址的选项；校验 Host、Origin 和页面令牌，别的网站不能替你点批准；批准和回退都带着你看到的版本号，内容变了就拒绝；简报里的外部文字一律转义，页面不含脚本。没有登录口令，能登录这台 Mac 的人和本机上的程序都能打开。
+
 ## 四、来源与模型后端
 
 - 来源（25 个启用）取自现有 OpenClaw：arxiv_monitor 的关键词检索，rss_blogs、ai_leaders_blogs、hn_watcher 的 feed，以及 rss_monitor/feeds.json。财经类 6 个、失效的 LangChain 和 36氪默认关闭。HF Daily Papers、GitHub Trending、OpenReview 等不是 RSS，下一版再接。
@@ -146,6 +165,7 @@ rsi_news/
   evaluate.py  自我评估接口：人类反馈、模型自评、统计、建议、JSONL 导出
   shadow.py    本地模型对 Doubao 的影子对比评测：只读快照 openclaw 缓存、补跑、确定性对比
   collect.py   接替 openclaw 四个采集任务（影子模式）；提示词在 collect_prompts.py，对齐度核对在 alignment.py
+  web.py       本机网页：浏览简报、打分、审批提案（只监听 127.0.0.1）
   store.py     SQLite：items / briefs / brief_items / feedback / self_evals
 ```
 
