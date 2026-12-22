@@ -37,6 +37,19 @@ class Evaluator:
         self.db.commit()
         return cur.lastrowid
 
+    def set_feedback(self, rating: int, brief_id: int, rank: int | None = None,
+                     comment: str = "") -> int:
+        """网页打分用：同一条再次打分时改掉上一次，而不是多记一条，免得改分把平均分带偏。"""
+        item_id = self.store.item_id_at(brief_id, rank) if rank is not None else None
+        r = self.db.execute("SELECT max(id) FROM feedback WHERE brief_id=? AND item_id IS ?",
+                            (brief_id, item_id)).fetchone()
+        if r[0] is None or (rank is not None and item_id is None):
+            return self.record_feedback(rating, brief_id, rank, comment)
+        self.db.execute("UPDATE feedback SET rating=?, comment=?, created_at=? WHERE id=?",
+                        (rating, comment, now(), r[0]))
+        self.db.commit()
+        return r[0]
+
     def self_critique(self, brief_id: int, brief_text: str, llm, cfg) -> dict:
         sys = P.CRITIQUE_SYSTEM.format(interests="、".join(cfg.interests))
         try:

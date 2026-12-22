@@ -154,12 +154,15 @@ def propose(store: Store, llm, cfg, n_eval: int = 16) -> Path:
     return report
 
 
-def approve(cfg) -> str:
+def approve(cfg, expect: str | None = None) -> str:
+    """expect：调用方看到的候选版本号；与当前候选不一致就拒绝，避免批准了没看过的内容。"""
     d = prompt_dir(cfg.db_path)
     cand = d / "candidate.json"
     if not cand.exists():
         raise ValueError("没有待批准的提案，先运行 improve")
     data = json.loads(cand.read_text(encoding="utf-8"))
+    if expect is not None and data["version"] != expect:
+        raise ValueError(f"候选已变成 {data['version']}，请重新看过再批准")
     hist = d / "history"
     hist.mkdir(exist_ok=True)
     active = d / "active.json"
@@ -171,13 +174,30 @@ def approve(cfg) -> str:
     return data["version"]
 
 
-def rollback(cfg) -> str:
+def _parent_file(d: Path, cur: dict) -> Path:
+    return d / "history" / f"{cur.get('parent')}.json"
+
+
+def rollback_target(cfg) -> str | None:
+    """回退后会生效的版本；已经是默认版本时返回 None。"""
     d = prompt_dir(cfg.db_path)
     active = d / "active.json"
     if not active.exists():
+        return None
+    cur = json.loads(active.read_text(encoding="utf-8"))
+    return cur["parent"] if _parent_file(d, cur).exists() else P.PROMPT_VERSION + "（默认版本）"
+
+
+def rollback(cfg, expect: str | None = None) -> str:
+    """expect：调用方看到的当前版本号；不一致就拒绝，避免重复点击连退两版。"""
+    d = prompt_dir(cfg.db_path)
+    active = d / "active.json"
+    if expect is not None and load_active(cfg.db_path)[0] != expect:
+        raise ValueError("当前版本已经变了，请刷新后再操作")
+    if not active.exists():
         return P.PROMPT_VERSION + "（已经是默认版本）"
     cur = json.loads(active.read_text(encoding="utf-8"))
-    parent = d / "history" / f"{cur.get('parent')}.json"
+    parent = _parent_file(d, cur)
     (d / "history" / f"{cur['version']}.rolledback.json").write_text(active.read_text(encoding="utf-8"), encoding="utf-8")
     if parent.exists():
         active.write_text(parent.read_text(encoding="utf-8"), encoding="utf-8")
