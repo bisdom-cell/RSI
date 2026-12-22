@@ -343,6 +343,8 @@ def parse_output(text: str) -> Dict[str, str]:
         elif cur == "practice" and re.match(r"^[⭐★\ufe0f]+(\s*/.*)?$", head):   # 漏写“评级”二字的星级行
             flush()
             cur, buf = "rating", [f"⭐ 评级: {head}"]
+        elif cur == "insight" and not buf and re.match(r"^[⭐★\ufe0f]+$", head):
+            continue                           # 9B 常在 💡 段开头先写一行星级，是在复述长度规则
         elif cur:
             buf.append(line)
     flush()

@@ -198,6 +198,12 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((c.stars(f["rating"]), c.stars(f["alignment"])), (4, 2))
         self.assertIn("写约", f["insight"])
 
+    def test_star_line_opening_insight_is_dropped(self):
+        """2026-12-22 Mac 实跑：9B 在 💡 段第一行单独写了星级。"""
+        f = c.parse_output(out6(4).replace("第一段", "⭐⭐⭐⭐\n第一段"))
+        self.assertEqual(f["insight"], "第一段\n\n第二段")
+        self.assertEqual(c.stars(f["rating"]), 4)
+
     def test_no_stars_is_zero(self):
         self.assertEqual(c.stars("⭐ 评级: 高"), 0)
 
