@@ -92,6 +92,48 @@ bash scripts/install_shadow.sh
 
 `install_shadow.sh` 装一个每 30 分钟运行的 launchd 任务（先快照，再补跑最多 20 条），日志在 `data/shadow/shadow.log`。报告写在 `data/shadow/report.md`。`data/` 含提示词和模型输出，不入库。
 
+## 四之三、接替 openclaw 的四个采集任务（影子模式）
+
+`collect.py` 接替 arxiv_monitor、rss_blogs、ai_leaders_blogs、run_hn_fixed。来源、筛选规则、提示词、六字段输出和知识库文件格式与 openclaw-model-bridge `0510ad6` 一致，模型换成本机的 qwen3.5:9b。
+
+```bash
+python3 -m rsi_news.collect sample
+python3 -m rsi_news.collect run arxiv_monitor
+python3 -m rsi_news.collect compare
+bash scripts/install_collect.sh
+```
+
+- `sample`：每个任务试跑 2 条，写到 `data/collect-sample/`，不影响去重记录。用来确认来源能抓到、输出格式正常。
+- `run`：正式跑一轮，任务名可写多个，或写 `all`。首次运行会从 openclaw 的去重记录只读导入，不会把旧文章重做一遍。
+- `compare`：与 openclaw 当天写进 `~/.kb/sources/` 的内容对照（条目重合、评级差）。
+- `install_collect.sh`：装四个 launchd 任务，时间比 openclaw 的同名任务晚 10 分钟；加 `--uninstall` 卸载。
+
+影子模式只写 `data/collect/`，不推送。写入目标落在 `~/.kb`、`~/.openclaw`、`~/openclaw-model-bridge` 里（含软链）时程序拒绝运行。目录内容：
+
+| 文件 | 对应 openclaw 的 |
+|---|---|
+| `sources/<文件名>.md` | `~/.kb/sources/<文件名>.md` |
+| `<任务>/llm_results.jsonl`、`last_run.json` | `~/.openclaw/jobs/<任务>/cache/` 下的同名文件 |
+| `<任务>/message.txt` | 推送的消息全文 |
+| `<任务>/runs/*.json` | 无，每轮的原文、模型输出和耗时 |
+
+与原脚本有意不同的地方：
+
+- 模型漏写评级或对齐度时重试一次。
+- 整轮分析失败时不记去重，下一轮重做；原 HN 任务会直接丢掉这批。
+- 博客任务同一天重跑时，新一段的标记带上时间；原脚本会把第二段整段丢掉。
+- Atom 源的日期取发布时间。原脚本实际取到的是更新时间。
+
+已知限制：Atom 源（如 Simon Willison）只把标题交给模型，没有摘要。原脚本如此，评测用的也是这份输入，切换后再改。
+
+**切换前还要解决**：openclaw 下游除了 `~/.kb/sources/`，还读另外三处，只接 `sources` 会让它们缺数据：
+
+- `~/.kb/notes/`：每轮经 `kb_write.sh` 写一条笔记，供晚间整理、周回顾和语义检索使用。
+- `cache/llm_results.jsonl`：每日“高对齐 Top 5”读它，超过约 26 小时未更新就跳过该来源。
+- `cache/last_run.json`：`job_watchdog.sh` 据此判断任务是否停摆，停更会告警。
+
+改了提示词，对比评测的结论就不再适用，需要重跑评测。`tests/test_collect.py` 会抽出 openclaw 原脚本的片段逐字核对（需要本机有该仓库，用 `OPENCLAW_REPO` 指定位置，找不到则跳过）。
+
 ## 五、结构
 
 ```
@@ -103,6 +145,7 @@ rsi_news/
   pipeline.py  抓取 → 去重 → 粗排 → 模型摘要打分 → 精排 → 要点与趋势 → 简报 → 自评
   evaluate.py  自我评估接口：人类反馈、模型自评、统计、建议、JSONL 导出
   shadow.py    本地模型对 Doubao 的影子对比评测：只读快照 openclaw 缓存、补跑、确定性对比
+  collect.py   接替 openclaw 四个采集任务（影子模式）；提示词在 collect_prompts.py，对齐度核对在 alignment.py
   store.py     SQLite：items / briefs / brief_items / feedback / self_evals
 ```
 
