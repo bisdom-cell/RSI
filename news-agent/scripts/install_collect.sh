@@ -36,7 +36,7 @@ while read -r JOB TIMES; do
 </dict></plist>
 PL
   launchctl bootstrap "gui/$(id -u)" "$PLIST"
-  echo "已安装 $JOB：$TIMES"
+  echo "已安装 ${JOB}：${TIMES}"
 done <<'JOBS'
 arxiv_monitor 8:10 20:10
 run_hn_fixed 8:55 14:55 20:55

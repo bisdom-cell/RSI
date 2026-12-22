@@ -213,10 +213,27 @@ class CompareTest(Base):
         for j in c.JOBS:
             self.run_job(j)
         shutil.copytree(self.data / "sources", self.home / ".kb" / "sources")
-        text = c.compare(self.data, "2026-12-22", self.home)
+        text = c.compare(self.data, "2026-12-22", self.home, verbose=True)
         self.assertIn("arxiv_monitor: openclaw 10 条，RSI 10 条，相同条目 10；评级相差 1 星以内 10/10", text)
         self.assertIn("run_hn_fixed: openclaw 5 条，RSI 5 条，相同条目 5；评级相差 1 星以内 5/5", text)
-        self.assertNotIn("仅", text)
+        self.assertNotIn("  仅", text)
+
+    def test_pairs_across_days(self):
+        self.run_job("run_hn_fixed")
+        kb = self.home / ".kb" / "sources"
+        kb.mkdir(parents=True)
+        (kb / "hn_daily.md").write_text(self.source("run_hn_fixed").replace("| 2026-12-22 |", "| 2026-12-23 |"),
+                                        encoding="utf-8")
+        for day, want in (("2026-12-22", "openclaw 0 条，RSI 5 条，相同条目 5"),
+                          ("2026-12-23", "openclaw 5 条，RSI 0 条，相同条目 5")):
+            self.assertIn(want, c.compare(self.data, day, self.home))
+
+
+class ScriptTest(unittest.TestCase):
+    def test_no_bare_variable_before_non_ascii(self):
+        """macOS 自带 bash 3.2 会把紧跟在 $VAR 后面的中文标点当成变量名的一部分，须写 ${VAR}。"""
+        for f in (Path(__file__).resolve().parents[1] / "scripts").glob("*.sh"):
+            self.assertEqual(re.findall(r"\$[A-Za-z_]\w*[^\x00-\x7f]", f.read_text(encoding="utf-8"), re.A), [], f.name)
 
 
 @unittest.skipUnless((REPO / "jobs").is_dir(), "没有 openclaw-model-bridge 仓库")

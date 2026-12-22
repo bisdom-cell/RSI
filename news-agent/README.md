@@ -105,7 +105,7 @@ bash scripts/install_collect.sh
 
 - `sample`：每个任务试跑 2 条，写到 `data/collect-sample/`，不影响去重记录。用来确认来源能抓到、输出格式正常。
 - `run`：正式跑一轮，任务名可写多个，或写 `all`。首次运行会从 openclaw 的去重记录只读导入，不会把旧文章重做一遍。
-- `compare`：与 openclaw 当天写进 `~/.kb/sources/` 的内容对照（条目重合、评级差）。
+- `compare`：与 openclaw 当天写进 `~/.kb/sources/` 的内容对照（条目重合、评级差）。两边去重各自独立，按链接跨日期配对；加 `-v` 列出只有一边有的条目。
 - `install_collect.sh`：装四个 launchd 任务，时间比 openclaw 的同名任务晚 10 分钟；加 `--uninstall` 卸载。
 
 影子模式只写 `data/collect/`，不推送。写入目标落在 `~/.kb`、`~/.openclaw`、`~/openclaw-model-bridge` 里（含软链）时程序拒绝运行。目录内容：

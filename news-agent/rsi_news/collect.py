@@ -584,39 +584,43 @@ def run_job(job: str, data_dir: Path, generate: Callable[[str], dict],
 _HN_LINE = re.compile(r"^- \*\*\[.*\]\((\S+)\)\*\* \| (\d{4}-\d{2}-\d{2}) \| (.*)$", re.M)
 
 
-def entries_for_day(job: str, path: Path, day: str) -> Dict[str, Tuple[int, int]]:
-    """从 sources 文件取某天的条目：链接 -> (评级, 对齐度)。HN 行内没有对齐度，记 0。"""
+def read_entries(job: str, path: Path) -> Dict[str, Tuple[str, int]]:
+    """从 sources 文件取全部条目：链接 -> (日期, 评级)。"""
     if not path.is_file():
         return {}
     text = path.read_text(encoding="utf-8", errors="replace")
     if job == "run_hn_fixed":
-        return {m.group(1): (stars(m.group(3)), 0) for m in _HN_LINE.finditer(text) if m.group(2) == day}
+        return {m.group(1): (m.group(2), stars(m.group(3))) for m in _HN_LINE.finditer(text)}
     out = {}
     for sec in re.split(r"^(?=## )", text, flags=re.M):
-        if not sec.startswith(f"## {day}"):
+        day = re.match(r"## (\d{4}-\d{2}-\d{2})", sec)
+        if not day:
             continue
         for block in re.split(r"^---$", sec, flags=re.M):
             link = re.search(r"^链接: (\S+)", block, re.M)
             if link:
                 r = re.search(r"^⭐ ?评级.*$", block, re.M)
-                a = re.search(r"^🎚️ 项目对齐度.*$", block, re.M)
-                out[link.group(1)] = (stars(r.group(0)) if r else 0, stars(a.group(0)) if a else 0)
+                out[link.group(1)] = (day.group(1), stars(r.group(0)) if r else 0)
     return out
 
 
-def compare(data_dir: Path, day: str, home: Optional[Path] = None) -> str:
+def compare(data_dir: Path, day: str, home: Optional[Path] = None, verbose: bool = False) -> str:
+    """按链接配对。两边的去重记录各自独立，同一条可能一边今天做、另一边明天做，
+    所以当天的条目在对方的全部日期里找。"""
     kb = (home or Path.home()) / ".kb" / "sources"
-    lines = [f"{day} 对照（openclaw 一侧只读）"]
+    lines = [f"{day} 对照（openclaw 一侧只读；相同条目含对方在其他日期做过的）"]
     for job, j in JOBS.items():
-        old = entries_for_day(job, kb / j.kb_file, day)
-        new = entries_for_day(job, data_dir / "sources" / j.kb_file, day)
-        both = [k for k in new if k in old]
-        rated = [(old[k][0], new[k][0]) for k in both if old[k][0] and new[k][0]]
-        lines.append(f"{job}: openclaw {len(old)} 条，RSI {len(new)} 条，相同条目 {len(both)}；"
+        old, new = read_entries(job, kb / j.kb_file), read_entries(job, data_dir / "sources" / j.kb_file)
+        old_day = [k for k, v in old.items() if v[0] == day]
+        new_day = [k for k, v in new.items() if v[0] == day]
+        both = [k for k in dict.fromkeys(old_day + new_day) if k in old and k in new]
+        rated = [(old[k][1], new[k][1]) for k in both if old[k][1] and new[k][1]]
+        lines.append(f"{job}: openclaw {len(old_day)} 条，RSI {len(new_day)} 条，相同条目 {len(both)}；"
                      + (f"评级相差 1 星以内 {sum(abs(a - b) <= 1 for a, b in rated)}/{len(rated)}"
                         if rated else "没有可比的评级"))
-        lines += [f"  仅 openclaw: {k}" for k in old if k not in new]
-        lines += [f"  仅 RSI: {k}" for k in new if k not in old]
+        if verbose:
+            lines += [f"  仅 openclaw: {k}" for k in old_day if k not in new]
+            lines += [f"  仅 RSI: {k}" for k in new_day if k not in old]
     return "\n".join(lines)
 
 
@@ -635,10 +639,11 @@ def main(argv=None) -> int:
         p.add_argument("--timeout", type=int, default=300)
     c = sub.add_parser("compare", help="与 openclaw 同一天的 sources 内容对照")
     c.add_argument("--date", default=f"{datetime.now(HKT):%Y-%m-%d}")
+    c.add_argument("-v", "--verbose", action="store_true", help="列出只有一边有的条目")
     a = ap.parse_args(argv)
 
     if a.cmd == "compare":
-        print(compare(root / "collect", a.date))
+        print(compare(root / "collect", a.date, verbose=a.verbose))
         return 0
     names = list(JOBS) if not a.jobs or "all" in a.jobs else a.jobs
     unknown = [n for n in names if n not in JOBS]
