@@ -28,11 +28,13 @@ MAX_GAP = "Mistral 推出 Vibe 新 Max-Tier 订阅，用量是 Pro 版的 5 倍�
 
 class ScriptLLM:
     """核对时，被核对的文字里含 word 就按规则给出一个不一致的说法；改写时依次返回 fixes 里的文字。
-    once 里的词只在第一次遇到时判不一致（模拟偶发的误判）；claims 依次充当各次核对里“说法”的写法。"""
+    once 里的词只在第一次遇到时判不一致（模拟偶发的误判）；claims 依次充当各次核对里“说法”的写法；
+    script 给出前几次核对各自用的规则（用完以后用 rules），模拟每一遍判得不一样。"""
     name = "script"
 
-    def __init__(self, rules=(), fixes=(), drop=(), once=(), claims=()):
-        self.rules = [(r + ("矛盾", IPO_DIFF, QUOTE)[len(r) - 1:]) for r in rules]   # (word, verdict, diff, quote)
+    def __init__(self, rules=(), fixes=(), drop=(), once=(), claims=(), script=()):
+        fill = lambda rs: [(r + ("矛盾", IPO_DIFF, QUOTE)[len(r) - 1:]) for r in rs]   # (word, verdict, diff, quote)
+        self.rules, self.script = fill(rules), [fill(rs) for rs in script]
         self.fixes, self.drop, self.once, self.claims, self.calls = list(fixes), drop, set(once), list(claims), []
 
     def chat(self, system, user, json_mode=False, max_tokens=512, schema=None):
@@ -45,7 +47,8 @@ class ScriptLLM:
             return json.dumps({"line": fix}, ensure_ascii=False)
         text = user.split("摘要：" if task == "TASK:factcheck" else "待核对的一句：")[-1].split("\n\n问题：")[0]
         said = self.claims.pop(0) if self.claims else text[:12]
-        hits = [r for r in self.rules if r[0] in text]
+        rules = self.script.pop(0) if self.script else self.rules
+        hits = [r for r in rules if r[0] in text]
         self.rules = [r for r in self.rules if not (r in hits and r[0] in self.once)]
         claims = [{"claim": said, "evidence": q, "meaning": "原文的意思", "problem": diff, "verdict": verdict}
                   for _, verdict, diff, q in hits]
@@ -118,22 +121,54 @@ class Items(unittest.TestCase):
         self.assertEqual(rows[0]["recheck"][0]["verdict"], "矛盾")
 
     def test_flag_that_does_not_come_back_is_only_recorded(self):
-        # 2026-12-23 在 Mac 上连核三遍：真错三遍都判出来，误判各只出现一遍
+        # 2026-12-23 在 Mac 上实测：误判每遍只有 1/7 到 2/7 的概率出现，核三遍里只出现一遍的不算
         rows, it, llm = [], item(summary=IPO_BAD), ScriptLLM([("计划上市",)], once=["计划上市"])
         res = F.check_items([it], llm, 3000, record=rows.append)
         self.assertEqual((it.check, res.doubted, [(i.hard, i.kind) for _, i in res.issues]), ("", [], [(False, "未复现")]))
-        self.assertEqual((len(llm.calls), rows[0]["recheck"][0]["verdict"]), (2, "一致"))
+        self.assertEqual((len(llm.calls), rows[0]["recheck"][0]["verdict"], rows[0]["third"][0]["verdict"]), (3, "一致", "一致"))
+
+    def test_two_passes_out_of_three_are_enough(self):
+        # 真错每遍被判出来的概率是 7/8：第二遍漏了，第三遍又判出来，算数
+        clean = [("别的词",)]
+        for script, calls in (([[("计划上市",)], clean, [("计划上市",)]], 3), ([[("计划上市",)], [("计划上市",)]], 2)):
+            rows, it, llm = [], item(summary=IPO_BAD), ScriptLLM(script=script)
+            F.check_items([it], llm, 3000, record=rows.append)
+            self.assertEqual((it.check, len(llm.calls), rows[0]["third"] is None), ("doubt", calls, calls == 2))
+            self.assertEqual(rows[0]["issues"][0]["hard"], True)
+
+    def test_saying_consistent_after_writing_a_difference_gets_a_second_look(self):
+        # Mac 上漏掉真错的那一遍：差别一栏写了“原文使用的是完成时”，结论却是一致
+        odd, hit, clean = [("计划上市", "一致", "原文使用的是完成时")], [("计划上市",)], [("别的词",)]
+        for script, check, calls in (([odd, hit, hit], "doubt", 3), ([odd, hit, clean], "", 3), ([odd, clean], "", 2)):
+            rows, it, llm = [], item(summary=IPO_BAD), ScriptLLM(script=script)
+            F.check_items([it], llm, 3000, record=rows.append)
+            self.assertEqual((it.check, len(llm.calls), rows[0]["claims"][0]["odd"]), (check, calls, True), script)
+
+    def test_what_counts_as_writing_a_difference(self):
+        same = ("措辞不同，但核心事实一致", "摘要内容与原文完全一致。", "属于概括，不构成矛盾", "无")
+        odd = ("原文使用的是完成时", "摘要说计划上市，与原文不一致", "原文用词是", "表述并不准确")
+        for diff, calls in [(d, 1) for d in same] + [(d, 2) for d in odd]:
+            llm = ScriptLLM([("计划上市", "一致", diff)])
+            F.check_items([item(summary=IPO_BAD)], llm, 3000)
+            self.assertEqual(len(llm.calls), calls, diff)
 
     def test_recheck_must_be_about_the_same_claim(self):
         same = ["Anthropic 等 AI 公司估值飙升并计划上市", "Anthropic 等 AI 公司计划上市"]      # 两遍拆句粒度不同，说的是一件事
-        other = ["Anthropic 等 AI 公司估值飙升并计划上市", "作者声明不接受被 AI 公司治理"]
-        for claims, check in ((same, "doubt"), (other, "")):
-            it = item(summary=IPO_BAD)
-            F.check_items([it], ScriptLLM([("计划上市",)], claims=claims), 3000)
-            self.assertEqual(it.check, check, claims)
+        other = ["Anthropic 等 AI 公司估值飙升并计划上市", "作者声明不接受被 AI 公司治理", "作者担忧权力被垄断"]
+        third = other[:2] + same[1:]                                       # 第三遍又说回第一遍那件事
+        for claims, check, calls in ((same, "doubt", 2), (other, "", 3), (third, "doubt", 3)):
+            it, llm = item(summary=IPO_BAD), ScriptLLM([("计划上市",)], claims=claims)
+            res = F.check_items([it], llm, 3000)
+            self.assertEqual((it.check, len(llm.calls)), (check, calls), claims)
+            kinds = {"doubt": ["矛盾"] + ["未复现"] * (calls - 2), "": ["未复现"] * 3}[check]      # 没凑够两遍的只记录
+            self.assertEqual(sorted(i.kind for _, i in res.issues), sorted(kinds))
         self.assertTrue(F._same("园艺", "园艺"))
         self.assertFalse(F._same("在隔离沙箱中瓦解强化学习加固的安全机制", "大模型甚至能执行在线自我手术移除自身防护"))
         self.assertFalse(F._same("", "计划上市"))
+        # 只是主语相同的两个说法不能算同一个（取自 Mac 上的真实记录），否则两处不相干的误判会凑成两票
+        self.assertFalse(F._same("Anthropic 等 AI 公司估值飙升", "Anthropic 等 AI 公司计划上市"))
+        self.assertFalse(F._same("Opus 5.6 新增密码学安全限制", "Opus 5.6 新增生物安全限制"))
+        self.assertTrue(F._same("Anthropic 等 AI 公司估值飙升并计划上市", "Anthropic 计划上市"))
 
     def test_failed_recheck_counts_as_not_reproduced(self):
         llm = ScriptLLM([("计划上市",)])
@@ -153,7 +188,7 @@ class Items(unittest.TestCase):
         for diff in ("原文并未明确声称是首次实现，而是强调性能更好", "虽然结论相近，但严格来说原文说的是相同参数量"):
             it, llm = item(summary=IPO_BAD), ScriptLLM([("计划上市", "矛盾", diff)])
             res = F.check_items([it], llm, 3000)
-            self.assertEqual((it.check, [(i.hard, i.kind) for _, i in res.issues], len(llm.calls)), ("", [(False, "措辞")], 1), diff)
+            self.assertEqual((it.check, [(i.hard, i.kind) for _, i in res.issues], len(llm.calls)), ("", [(False, "措辞")], 2), diff)
 
     def test_truncated_output_is_reported(self):
         rows, llm = [], mock.Mock()
@@ -161,6 +196,51 @@ class Items(unittest.TestCase):
         res = F.check_items([item(summary=IPO_BAD)], llm, 3000, record=rows.append)
         self.assertEqual((res.checked, len(res.failed), llm.chat.call_count), (0, 1, 2))
         self.assertIn("写到一半", rows[0]["error"])
+
+    def test_finished_claims_are_kept_when_the_output_is_cut(self):
+        ok = {"claim": "作者声明不接受被 AI 公司治理", "evidence": QUOTE, "meaning": "原文的意思", "problem": "无", "verdict": "一致"}
+        bad = dict(ok, claim="Anthropic 等 AI 公司计划上市", problem=IPO_DIFF, verdict="矛盾")
+        cut = '{"claims": [' + json.dumps(ok, ensure_ascii=False) + ', {"claim": "Anthropic 等", "evidence": "' + QUOTE + '"   \n\n  '
+        whole = json.dumps({"claims": [ok, bad]}, ensure_ascii=False)
+        self.assertEqual(F._whole_claims(cut), [ok])
+        self.assertEqual(F._whole_claims(whole), [ok, bad])
+        self.assertEqual(F._whole_claims('{"claims": [{"claim": "写到一半'), [])
+        self.assertEqual(F._whole_claims("不是 JSON"), [])
+        # 两次都被截断：写完整的那一个说法算数，没核到的部分靠再核一遍补上
+        rows, it, llm = [], item(summary=IPO_BAD), mock.Mock()
+        llm.chat.side_effect = [cut, cut, whole, whole]
+        res = F.check_items([it], llm, 3000, record=rows.append)
+        self.assertEqual((it.check, res.failed, llm.chat.call_count), ("doubt", [], 4))
+        self.assertEqual((len(rows[0]["claims"]), [c.get("cut") is not None for c in rows[0]["calls"]]),
+                         (1, [True, True, False, False]))
+        self.assertTrue(llm.chat.call_args_list[1].args[1].endswith(F.RETRY_NOTE))       # 重试时提醒它写短、别用英文双引号
+        self.assertFalse(llm.chat.call_args_list[2].args[1].endswith(F.RETRY_NOTE))
+        # 截断以后再核也没有疑点：算核对过，不标
+        it, llm = item(summary=IPO_BAD), mock.Mock()
+        llm.chat.side_effect = [cut, cut, json.dumps({"claims": [ok]}, ensure_ascii=False)]
+        res = F.check_items([it], llm, 3000)
+        self.assertEqual((it.check, res.checked, res.failed, llm.chat.call_count), ("", 1, [], 3))
+
+    def test_each_call_is_traced(self):
+        rows, llm = [], ScriptLLM([("计划上市",)])
+        llm.last = {"tokens": 321, "reason": "stop", "secs": 8.1, "tail_blank": 0}
+        F.check_items([item(summary=IPO_BAD)], llm, 3000, record=rows.append)
+        self.assertEqual(rows[0]["calls"], [dict(llm.last, task="factcheck")] * 2)
+        rows, llm = [], ScriptLLM()                      # 后端不报这些信息时，只记是哪一种调用
+        F.check_items([item(summary=IPO_GOOD)], llm, 3000, record=rows.append)
+        self.assertEqual(rows[0]["calls"], [{"task": "factcheck"}])
+
+    def test_votes_are_counted_per_claim(self):
+        a, b = F.Issue("甲", hard=True, kind="矛盾", claim="公司计划明年上市"), F.Issue("乙", hard=True, kind="矛盾", claim="营收增长三成")
+        soft = F.Issue("丙", kind="没提", claim="内置测试库")
+        self.assertEqual([(i.text, n) for i, n in F._votes([[a, soft], [b], [a]])], [("甲", 2), ("乙", 1)])
+        out = F._tally([[a, soft], [b], [a]])
+        self.assertEqual([(i.text, i.hard, i.kind) for i in out], [("甲", True, "矛盾"), ("乙", False, "未复现"), ("丙", False, "没提")])
+        # 同一遍里对同一个说法判出两条，只算一票
+        self.assertEqual([n for _, n in F._votes([[a, a]])], [1])
+        # 第一遍口气犹豫、后两遍都判成硬矛盾：算数，而且不重复列
+        hedged = F.Issue("甲？", kind="措辞", claim="公司计划明年上市")
+        self.assertEqual([(i.text, i.hard) for i in F._tally([[hedged], [a], [a]])], [("甲", True)])
 
     def test_contradiction_without_real_quote_is_only_recorded(self):
         for quote in ("Anthropic plans to go public next year", ""):
@@ -466,6 +546,29 @@ class Backend(unittest.TestCase):
         self.assertEqual((d["details"]["quantization_level"], d["parameters"], d["info"], d["version"]),
                          ("Q4_K_M", "top_k 20", {"general.name": "q"}, "9.9"))
         self.assertIn("error", OllamaLLM("http://127.0.0.1:9", "m").describe())
+
+    def test_chat_keeps_what_the_backend_said_about_the_call(self):
+        import http.server
+        import threading
+        from rsi_news.llm import OllamaLLM
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                body = {"message": {"content": '{"claims": []}   \n\n \t'}, "done_reason": "length", "eval_count": 1200,
+                        "total_duration": 21_400_000_000}
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        llm = OllamaLLM(f"http://127.0.0.1:{srv.server_port}/", "m")
+        self.assertEqual(llm.chat("s", "u", json_mode=True), '{"claims": []}')
+        self.assertEqual(llm.last, {"tokens": 1200, "reason": "length", "secs": 21.4, "tail_blank": 7})
 
 
 if __name__ == "__main__":

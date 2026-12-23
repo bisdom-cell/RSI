@@ -42,6 +42,7 @@ class OllamaLLM:
         self.url = base_url.rstrip("/") + "/api/chat"
         self.model, self.temperature, self.timeout, self.think = model, temperature, timeout, think
         self.name = f"ollama:{model}"
+        self.last: dict = {}      # 最近一次调用的情况（写了多少、为什么停、花了多久），排查用
 
     def chat(self, system: str, user: str, json_mode: bool = False,
              max_tokens: int = JSON_MAX_TOKENS, schema: dict | None = None) -> str:
@@ -64,8 +65,12 @@ class OllamaLLM:
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             out = json.loads(r.read())
-        return _THINK.sub("", out["message"]["content"]).strip()
-
+        text = out["message"]["content"]
+        # done_reason 是 length 说明写到了 num_predict 上限；结尾的空白个数用来认出“写完一个值以后一直输出空白”
+        self.last = {"tokens": out.get("eval_count"), "reason": out.get("done_reason"),
+                     "secs": round((out.get("total_duration") or 0) / 1e9, 1),
+                     "tail_blank": len(text) - len(text.rstrip())}
+        return _THINK.sub("", text).strip()
 
     def describe(self) -> dict:
         """模型的量化方式和默认生成参数。同一个模型在两台机器上判断不一样时，靠它排查。"""
