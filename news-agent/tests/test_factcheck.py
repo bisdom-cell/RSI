@@ -410,6 +410,30 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertEqual([json.loads(s)["run"] for s in logs[0].read_text(encoding="utf-8").splitlines()], [1] * 3 + [2] * 3 + [1])
 
+    def test_check_facts_rechecks_the_sentence_without_its_note(self, _):
+        from rsi_news.cli import main
+
+        class Stuck(PipelineLLM):       # 趋势那句有硬矛盾，而且怎么改都改不好
+            asked = []
+
+            def chat(self, system, user, json_mode=False, max_tokens=512, schema=None):
+                if system.startswith("TASK:linecheck"):
+                    self.asked.append(user.split("待核对的一句：")[-1])
+                    if "趋势判断" in user:
+                        return json.dumps({"claims": [{"claim": "趋势", "evidence": "New open LLM agent framework released",
+                                                       "problem": "清单说的是框架发布", "verdict": "矛盾"}]}, ensure_ascii=False)
+                if system.startswith("TASK:linefix"):
+                    return json.dumps({"line": "（模拟）趋势判断：还是没改好的一句话"}, ensure_ascii=False)
+                return super().chat(system, user, json_mode)
+        llm = Stuck()
+        text = run(self.cfg, llm).read_text(encoding="utf-8")
+        self.assertIn("待接入真实模型（核对存疑：清单说的是框架发布（原文：New open LLM agent framework released））\n", text)
+        del Stuck.asked[:]
+        with mock.patch("rsi_news.cli.make_llm", return_value=llm), mock.patch("builtins.print"):
+            self.assertEqual(main(["-c", self.cfg_path, "check-facts"]), 0)
+        self.assertTrue(Stuck.asked)
+        self.assertFalse([s for s in Stuck.asked if "核对存疑" in s])
+
     def test_check_facts_without_a_brief_creates_nothing(self, _):
         from rsi_news.cli import main
         with mock.patch("builtins.print"):

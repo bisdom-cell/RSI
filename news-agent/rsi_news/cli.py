@@ -35,6 +35,7 @@ def check_fulltext(cfg, urls: list[str]) -> int:
 
 def check_facts(cfg, brief: int | None, runs: int = 1) -> int:
     """把已生成的简报重新对照原文核对。只显示结果并写核对记录，不改简报和数据库。"""
+    import re
     import time
     from collections import Counter
     from dataclasses import replace
@@ -89,6 +90,7 @@ def check_facts(cfg, brief: int | None, runs: int = 1) -> int:
         body = path.read_text(encoding="utf-8").partition("## 今日要点与趋势")[2].partition("\n## ")[0]
         print("\n总览（对照的是简报里的摘要）：")
         for line in filter(None, map(str.strip, body.splitlines())):
+            line = re.sub(r"（核对存疑：.*）$", "", line)      # 生成简报时加在句末的标注不是总览本身，不拿去再核对
             new, res = check_overview(line, items, llm, recorder(out, brief=bid, run=1))
             if res.checked or res.failed:
                 show(line[:60], res)
