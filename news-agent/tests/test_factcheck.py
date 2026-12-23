@@ -115,6 +115,12 @@ class Overview(unittest.TestCase):
         self.assertEqual(len(res.withdrawn), 1)
 
 
+    def test_guess_is_not_an_error(self):
+        llm = ScriptLLM(["若此类"])
+        _, res = F.check_overview("- 若此类方法解决稳定性问题，将加速落地。", self.ITEMS, llm)
+        self.assertEqual((res.checked, res.issues), (1, []))
+
+
 class PipelineLLM(FakeLLM):
     def chat(self, system, user, json_mode=False, max_tokens=512):
         if system.startswith("TASK:factcheck") and "Gardening" in user and "已改正" not in user.split("摘要：")[-1]:

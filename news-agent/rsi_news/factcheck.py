@@ -22,6 +22,7 @@ from .models import Item
 log = logging.getLogger("rsi_news")
 
 ROUNDS = 2                # 最多改写几轮
+GUESS = re.compile(r"[“\"]?(若|如果|一旦|预计|可能|有望)")   # 总览里以这些词开头的说法是推测，不算事实错误
 MAX_TOKENS = 900          # 逐条列依据，比单条摘要的输出长
 WITHDRAWN = "（摘要没有通过事实核对，已撤下，请看原文。）"
 
@@ -53,7 +54,7 @@ LINE_SYSTEM = """TASK:linecheck
 {"claims": [{"claim": "<这句话把它说成什么>", "quote": "<清单里对应条目的原话；找不到写空>", "diff": "<出入，不超过 30 字，没有就写无>", "ok": <true 或 false>}]}
 - 这句话把某个条目当作某类例子时，该条目自己的摘要必须写明这一点，否则 ok 是 false；
 - 状态、主体、数字、比较方向必须与清单一致；
-- 对未来的推测（预计、可能）和置信度不用核对，只核对它引用的事实。"""
+- 对未来的推测（“若……”“将……”“预计”“可能”“有望”引出的部分）和置信度本来就没有依据，不要列进 claims，只核对它引用的事实。"""
 
 LINE_USER = """条目清单：
 {digest}
@@ -133,11 +134,11 @@ def _ask(llm, system: str, user: str) -> dict:
         return parse_json(llm.chat(system, user + "\n（只输出简短 JSON。）", json_mode=True, max_tokens=MAX_TOKENS))
 
 
-def _model_issues(llm, system: str, user: str) -> list[str]:
+def _model_issues(llm, system: str, user: str, skip=None) -> list[str]:
     claims = _ask(llm, system, user)["claims"]
     out = []
     for c in claims:
-        if c.get("ok") in (True, "true"):
+        if c.get("ok") in (True, "true") or (skip and skip.match(str(c.get("claim", "")))):
             continue
         quote = str(c.get("quote") or "").strip()
         out.append(f"“{c.get('claim', '')}”：{c.get('diff', '')}" + (f"（原文：{quote}）" if quote else "（原文没有依据）"))
@@ -201,7 +202,7 @@ def check_overview(overview: str, items: list[Item], llm) -> tuple[str, Result]:
         return LINE_USER.format(digest=digest, line=text)
 
     def find(text):
-        return number_issues("", digest, text) + _model_issues(llm, LINE_SYSTEM, user(text))
+        return number_issues("", digest, text) + _model_issues(llm, LINE_SYSTEM, user(text), GUESS)
     res, out = Result(), []
     for raw in overview.splitlines():
         m = re.match(r"(\s*(?:[-*]|\d+\.)\s+)(.+)", raw)
