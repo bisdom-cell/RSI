@@ -63,6 +63,17 @@ class Evaluator:
         self.db.commit()
         return scores
 
+    def record_checks(self, brief_id: int, res, signals: list[tuple[str, str]], model: str) -> None:
+        """事实核对的结果也记进自评表。signals（哪一条, 问题）写在 notes 里，improve 改写摘要提示词时会读到。
+        限制长度，免得把 improve 的提示词撑爆。"""
+        scores = {"checked": res.checked, "doubted": len(res.doubted),
+                  "fixed": len(res.fixed), "failed": len(res.failed)}
+        self.db.execute(
+            "INSERT INTO self_evals(brief_id,evaluator,scores_json,notes,created_at) VALUES(?,?,?,?,?)",
+            (brief_id, f"factcheck:{model}", json.dumps(scores, ensure_ascii=False),
+             "\n".join(f"{name}：{text}" for name, text in signals)[:400], now()))
+        self.db.commit()
+
     def stats(self) -> dict:
         q = self.db.execute
         return {

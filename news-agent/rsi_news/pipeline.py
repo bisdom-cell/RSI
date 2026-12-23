@@ -1,4 +1,4 @@
-"""主流程：抓取 → 去重 → 粗排 → 补正文 → 摘要打分 → 排序 → 生成简报 → 自评。"""
+"""主流程：抓取 → 去重 → 粗排 → 补正文 → 摘要打分 → 排序 → 核对事实 → 生成简报 → 自评。"""
 from __future__ import annotations
 
 import logging
@@ -13,6 +13,7 @@ from . import prompts as P
 from .config import Config
 from .dedup import dedup
 from .evaluate import Evaluator
+from .factcheck import Result, check_items, check_overview, digest_of, recorder
 from .fulltext import enrich
 from .improve import load_active
 from .llm import LLM, parse_json, preflight
@@ -98,8 +99,9 @@ def summarize(items: list[Item], llm: LLM, cfg: Config, item_system: str = P.ITE
         log.info("[%d/%d] rel=%.0f %s", n, len(items), it.relevance, it.title[:50])
 
 
-def render(news: list[Item], papers: list[Item], overview: str, date: str) -> str:
-    lines = [f"# 每日资讯简报 · {date}", "", "## 今日要点与趋势", "", overview.strip(), ""]
+def render(news: list[Item], papers: list[Item], overview: str, date: str, checked: str = "") -> str:
+    lines = [f"# 每日资讯简报 · {date}", ""] + ([f"*{checked}*", ""] if checked else [])
+    lines += ["## 今日要点与趋势", "", overview.strip(), ""]
     r = 0
     for title, group in (("精选资讯", news), ("论文精选", papers)):
         if not group:
@@ -109,7 +111,10 @@ def render(news: list[Item], papers: list[Item], overview: str, date: str) -> st
             r += 1
             when = it.published.strftime("%m-%d %H:%M") if it.published else "时间未知"
             lines += [f"### {r}. [{it.title}]({it.url})",
-                      f"*{it.source} · {when} · 相关度 {it.relevance:.0f}/5*", "", it.summary, ""]
+                      f"*{it.source} · {when} · 相关度 {it.relevance:.0f}/5{' · 核对存疑' if it.check == 'doubt' else ''}*",
+                      "", it.summary, ""]
+            if it.check == "doubt":
+                lines += [f"核对存疑：{it.check_note}", ""]
     lines += ["---", "反馈：`rsi-news feedback --rating 1-5 [--item 序号] [--comment 文字]`"]
     return "\n".join(lines)
 
@@ -136,23 +141,36 @@ def run(cfg: Config, llm: LLM) -> Path:
     news = [i for i in ranked if i.kind != "paper"][:cfg.top_k_in_brief]
     papers = [i for i in ranked if i.kind == "paper"][:cfg.top_k_papers]
     top = news + papers   # 序号与简报中一致，feedback --item 用
-    digest = "\n".join(f"- [{i.source}] {i.title}：{i.summary}" for i in top)
+    date = datetime.now().strftime("%Y-%m-%d")
+    checks, record = Result(), None
+    if cfg.fact_check and top:
+        record = recorder(cfg.db_path.parent / "factcheck" / f"{date}.jsonl",
+                          at=datetime.now().isoformat(timespec="seconds"), model=llm.name)
+        checks = check_items(top, llm, cfg.fulltext_chars, THIN, record)
+    # 硬矛盾和漏掉的标题数字留给 improve 参考；“原文没提”一类模型爱挑措辞，不拿去改提示词
+    signals = [(name, i.text) for name, i in checks.issues if i.hard or i.kind == "遗漏"]
+    digest = digest_of(top)
     overview = llm.chat(P.OVERVIEW_SYSTEM.format(lang=cfg.language, interests="、".join(cfg.interests)),
                         digest or "（今天没有新资讯）") if top else "- 今天没有新的资讯。"
+    if record:
+        overview, res = check_overview(overview, top, llm, record)
+        checks.add(res)
 
-    date = datetime.now().strftime("%Y-%m-%d")
     cfg.brief_dir.mkdir(parents=True, exist_ok=True)
     path = cfg.brief_dir / f"{date}.md"
     if path.exists():
         path = cfg.brief_dir / f"{date}-{datetime.now():%H%M%S}.md"
-    text = render(news, papers, overview, date)
+    text = render(news, papers, overview, date, checks.line() if checks.checked or checks.failed else "")
     path.write_text(text, encoding="utf-8")
 
-    snapshot = {"interests": cfg.interests, "top_k": cfg.top_k_in_brief,
+    snapshot = {"interests": cfg.interests, "top_k": cfg.top_k_in_brief, "fact_check": cfg.fact_check,
                 "sources": [asdict(s) for s in cfg.sources]}
     bid = store.save_brief(path, top, llm.name, prompt_ver, snapshot)
     log.info("简报 #%d 已写入 %s", bid, path)
 
+    if checks.checked or checks.failed:
+        log.info(checks.line())
+        Evaluator(store).record_checks(bid, checks, signals, llm.name)
     if cfg.self_critique and top:
         Evaluator(store).self_critique(bid, text, llm, cfg)
     notify(cfg, path, len(news), len(papers))
