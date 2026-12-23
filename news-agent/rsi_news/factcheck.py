@@ -82,6 +82,8 @@ def _schema(*fields: str) -> dict:
 # 交给支持结构化输出的后端（Ollama）约束格式；字段顺序就是模型书写的顺序
 CHECK_SCHEMA = _schema("claim", "evidence", "meaning", "problem")
 LINE_SCHEMA = _schema("claim", "evidence", "problem")
+FIX_SCHEMA = {"type": "object", "required": ["line"], "properties": {"line": {"type": "string"}}}
+FIX_TOKENS = 400          # 改写只出一句话；不设上限时模型偶尔会一直写到输出上限
 
 LINE_USER = """条目清单：
 {source}
@@ -248,15 +250,15 @@ def _quoted(quote: str, source_key: str) -> bool:
     return bool(parts) and all(p in source_key for p in parts)
 
 
-def _ask(llm, system: str, user: str, schema: dict | None = None) -> dict:
+def _ask(llm, system: str, user: str, schema: dict | None = None, max_tokens: int = MAX_TOKENS) -> dict:
     def chat(text: str) -> str:
         try:
-            return llm.chat(system, text, json_mode=True, max_tokens=MAX_TOKENS, schema=schema)
+            return llm.chat(system, text, json_mode=True, max_tokens=max_tokens, schema=schema)
         except urllib.error.HTTPError as e:
             if e.code != 400 or schema is None:
                 raise
             # 后端不认 JSON Schema（例如旧版 Ollama）：退回普通 JSON 模式，缺字段由 _judge 兜底
-            return llm.chat(system, text, json_mode=True, max_tokens=MAX_TOKENS)
+            return llm.chat(system, text, json_mode=True, max_tokens=max_tokens)
     try:
         return parse_json(chat(user))
     except ValueError:        # 偶发的不完整 JSON（多半是写得太长被截断），重试一次
@@ -394,7 +396,7 @@ def _repair(llm, line: str, issues: list[Issue], find, user) -> tuple[str | None
         ask = user(line) + "\n\n问题：\n- " + "\n- ".join(
             i.text + (f"（清单原话：{i.quote}）" if i.quote else "") for i in issues)
         try:
-            new = " ".join(str(_ask(llm, LINE_FIX_SYSTEM, ask)["line"]).split())
+            new = " ".join(str(_ask(llm, LINE_FIX_SYSTEM, ask, FIX_SCHEMA, FIX_TOKENS)["line"]).split())
             if not new or new == line or len(new) > limit:
                 break
             line, issues = new, [i for i in find(new)[0] if i.kind != "未复现"]
