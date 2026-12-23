@@ -27,12 +27,13 @@ MAX_GAP = "Mistral 推出 Vibe 新 Max-Tier 订阅，用量是 Pro 版的 5 倍�
 
 
 class ScriptLLM:
-    """核对时，被核对的文字里含 word 就按规则给出一个不一致的说法；改写时依次返回 fixes 里的文字。"""
+    """核对时，被核对的文字里含 word 就按规则给出一个不一致的说法；改写时依次返回 fixes 里的文字。
+    once 里的词只在第一次遇到时判不一致（模拟偶发的误判）；claims 依次充当各次核对里“说法”的写法。"""
     name = "script"
 
-    def __init__(self, rules=(), fixes=(), drop=()):
+    def __init__(self, rules=(), fixes=(), drop=(), once=(), claims=()):
         self.rules = [(r + ("矛盾", IPO_DIFF, QUOTE)[len(r) - 1:]) for r in rules]   # (word, verdict, diff, quote)
-        self.fixes, self.drop, self.calls = list(fixes), drop, []
+        self.fixes, self.drop, self.once, self.claims, self.calls = list(fixes), drop, set(once), list(claims), []
 
     def chat(self, system, user, json_mode=False, max_tokens=512, schema=None):
         task = system.split("\n")[0]
@@ -43,9 +44,12 @@ class ScriptLLM:
                 raise fix
             return json.dumps({"line": fix}, ensure_ascii=False)
         text = user.split("摘要：" if task == "TASK:factcheck" else "待核对的一句：")[-1].split("\n\n问题：")[0]
-        claims = [{"claim": text[:12], "evidence": q, "meaning": "原文的意思", "problem": diff, "verdict": verdict}
-                  for word, verdict, diff, q in self.rules if word in text]
-        claims = claims or [{"claim": text[:12], "evidence": QUOTE, "meaning": "原文的意思", "problem": "无", "verdict": "一致"}]
+        said = self.claims.pop(0) if self.claims else text[:12]
+        hits = [r for r in self.rules if r[0] in text]
+        self.rules = [r for r in self.rules if not (r in hits and r[0] in self.once)]
+        claims = [{"claim": said, "evidence": q, "meaning": "原文的意思", "problem": diff, "verdict": verdict}
+                  for _, verdict, diff, q in hits]
+        claims = claims or [{"claim": said, "evidence": QUOTE, "meaning": "原文的意思", "problem": "无", "verdict": "一致"}]
         return json.dumps({"claims": [{k: v for k, v in c.items() if k not in self.drop} for c in claims]},
                           ensure_ascii=False)
 
@@ -109,8 +113,54 @@ class Items(unittest.TestCase):
         res = F.check_items([it], llm, 3000, record=rows.append)
         self.assertEqual((it.summary, it.check, res.doubted, res.fixed), (IPO_BAD, "doubt", [IPO.title[:50]], []))
         self.assertEqual(it.check_note, f"“Anthropic 等”：{IPO_DIFF}（原文：{QUOTE}）")
-        self.assertEqual(len(llm.calls), 1)                      # 只核对，不改写
+        self.assertEqual([c[0] for c in llm.calls], ["TASK:factcheck"] * 2)      # 核对一遍、复核一遍，不改写
         self.assertEqual((rows[0]["kind"], rows[0]["claims"][0]["found"], rows[0]["issues"][0]["hard"]), ("item", True, True))
+        self.assertEqual(rows[0]["recheck"][0]["verdict"], "矛盾")
+
+    def test_flag_that_does_not_come_back_is_only_recorded(self):
+        # 2026-12-23 在 Mac 上连核三遍：真错三遍都判出来，误判各只出现一遍
+        rows, it, llm = [], item(summary=IPO_BAD), ScriptLLM([("计划上市",)], once=["计划上市"])
+        res = F.check_items([it], llm, 3000, record=rows.append)
+        self.assertEqual((it.check, res.doubted, [(i.hard, i.kind) for _, i in res.issues]), ("", [], [(False, "未复现")]))
+        self.assertEqual((len(llm.calls), rows[0]["recheck"][0]["verdict"]), (2, "一致"))
+
+    def test_recheck_must_be_about_the_same_claim(self):
+        same = ["Anthropic 等 AI 公司估值飙升并计划上市", "Anthropic 等 AI 公司计划上市"]      # 两遍拆句粒度不同，说的是一件事
+        other = ["Anthropic 等 AI 公司估值飙升并计划上市", "作者声明不接受被 AI 公司治理"]
+        for claims, check in ((same, "doubt"), (other, "")):
+            it = item(summary=IPO_BAD)
+            F.check_items([it], ScriptLLM([("计划上市",)], claims=claims), 3000)
+            self.assertEqual(it.check, check, claims)
+        self.assertTrue(F._same("园艺", "园艺"))
+        self.assertFalse(F._same("在隔离沙箱中瓦解强化学习加固的安全机制", "大模型甚至能执行在线自我手术移除自身防护"))
+        self.assertFalse(F._same("", "计划上市"))
+
+    def test_failed_recheck_counts_as_not_reproduced(self):
+        llm = ScriptLLM([("计划上市",)])
+        plain, n = llm.chat, []
+
+        def chat(*a, **kw):
+            n.append(1)
+            if len(n) > 1:
+                raise OSError("超时")
+            return plain(*a, **kw)
+        llm.chat = chat
+        it = item(summary=IPO_BAD)
+        res = F.check_items([it], llm, 3000)
+        self.assertEqual((it.check, res.checked, res.failed, res.issues[0][1].kind), ("", 1, [], "未复现"))
+
+    def test_hesitant_contradiction_is_only_recorded(self):
+        for diff in ("原文并未明确声称是首次实现，而是强调性能更好", "虽然结论相近，但严格来说原文说的是相同参数量"):
+            it, llm = item(summary=IPO_BAD), ScriptLLM([("计划上市", "矛盾", diff)])
+            res = F.check_items([it], llm, 3000)
+            self.assertEqual((it.check, [(i.hard, i.kind) for _, i in res.issues], len(llm.calls)), ("", [(False, "措辞")], 1), diff)
+
+    def test_truncated_output_is_reported(self):
+        rows, llm = [], mock.Mock()
+        llm.chat.return_value = '{"claims": [{"claim": "写到一半'
+        res = F.check_items([item(summary=IPO_BAD)], llm, 3000, record=rows.append)
+        self.assertEqual((res.checked, len(res.failed), llm.chat.call_count), (0, 1, 2))
+        self.assertIn("写到一半", rows[0]["error"])
 
     def test_contradiction_without_real_quote_is_only_recorded(self):
         for quote in ("Anthropic plans to go public next year", ""):
@@ -124,9 +174,9 @@ class Items(unittest.TestCase):
         thin = item(summary="仅据标题，MIT 发布了新许可协议。", title="MIT + NO CLAUDE License (MITNC-1.0)", content="")
         llm = ScriptLLM(rule)
         res = F.check_items([rich, thin], llm, 3000)
-        self.assertEqual((rich.check, thin.check, len(res.issues)), ("", "doubt", 2))
+        self.assertEqual((rich.check, thin.check, len(res.issues), len(llm.calls)), ("", "doubt", 2, 3))
         self.assertEqual(thin.check_note, "“MIT 发布了新许可协议”：原文没提")
-        self.assertTrue(llm.calls[1][1].endswith("摘要：MIT 发布了新许可协议。"))    # “仅据标题”不交给模型当成一个说法
+        self.assertTrue(llm.calls[2][1].endswith("摘要：MIT 发布了新许可协议。"))    # “仅据标题”不交给模型当成一个说法
 
     def test_good_summary_untouched_with_one_call(self):
         it, llm = item(summary=IPO_GOOD), ScriptLLM([("计划上市",)])
@@ -230,6 +280,17 @@ class Overview(unittest.TestCase):
         llm = ScriptLLM([self.WRONG_EXAMPLE], ["趋势观察：Nanoindentation 仍是例子，递归自我改进走向实用。", self.GOOD])
         out, res = F.check_overview(self.TEXT, self.ITEMS, llm)
         self.assertEqual((out.splitlines()[-1], len(res.fixed), llm.count("TASK:linefix")), ("- " + self.GOOD, 1, 2))
+
+    def test_flag_that_does_not_come_back_changes_nothing(self):
+        llm = ScriptLLM([self.WRONG_EXAMPLE], [self.GOOD], once=["Nanoindentation"])
+        out, res = F.check_overview(self.TEXT, self.ITEMS, llm)
+        self.assertEqual((out, res.fixed, res.doubted, [i.kind for _, i in res.issues], llm.count("TASK:linefix")),
+                         (self.TEXT, [], [], ["未复现"], 0))
+
+    def test_rewrite_is_not_rejected_for_a_one_off_flag(self):
+        llm = ScriptLLM([self.WRONG_EXAMPLE, ("SIMON）", "没提", "清单没有这层意思", "")], [self.GOOD], once=["SIMON）"])
+        out, res = F.check_overview(self.TEXT.splitlines()[-1], self.ITEMS, llm)
+        self.assertEqual((out, len(res.fixed), llm.count("TASK:linefix")), ("- " + self.GOOD, 1, 1))
 
     def test_unfixable_line_is_kept(self):
         for fix in ("还是提到 Nanoindentation 的句子", "", "长" * 700, OSError("模型断开")):

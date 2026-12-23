@@ -2,31 +2,35 @@
 
 为什么不靠 evaluate.self_critique：它只看得到简报本身，看不到原文，查不出“通顺但写错”的句子。
 
-核对的和写摘要的是同一个本地小模型。它会漏判，也爱挑措辞：2026-12-23 在真实简报上让它自动改写摘要，
-6 处改写没有一处改的是真错，还把一处改错了。所以对单条摘要只认证据、不动原文：
+核对的和写摘要的是同一个本地小模型。2026-12-23 在真实简报上实测（Mac，Ollama）：
+- 让它发现出入就自动改写摘要：6 处改写没有一处改的是真错，还把一处改错了；
+- 同一份简报连核三遍：真错三遍都被判出来，误判和挑措辞各只在一遍里出现。
+所以这里只认证据、只认复现，不动摘要：
 
 单条摘要
   1. 模型把摘要拆成几个说法，每个说法抄出原文依据，先用中文说清原文的意思，再判断一致、矛盾还是原文没提；
-  2. 只有“硬矛盾”才进简报：模型判了矛盾，并且它抄的那句原文确实能在原文里找到；
-     或者摘要里的数字在原文里找不到（这一项由程序核对，不靠模型）；
-     或者原文只有标题，摘要却写了标题里没有的事；
-  3. 有硬矛盾的条目不改写，在简报里标“核对存疑”，写明疑点和原文原句，并且只以标题参与写总览；
-  4. 其余的（原文没提、标题里的金额没写进摘要）只进核对记录，用来评估和改进。
+  2. 判了矛盾、它抄的那句原文确实能在原文里找到、口气也不犹豫的，算“硬矛盾”候选；
+     原文只有标题时，“原文没提”也算候选；
+  3. 有候选就再核一遍，同一个说法两遍都被判出来才算数；
+  4. 摘要里的数字在原文里找不到，也算硬矛盾（由程序核对，不靠模型，不用复核）；
+  5. 有硬矛盾的条目不改写，在简报里标“核对存疑”，写明疑点和原文原句，并且只以标题参与写总览；
+  6. 其余的（原文没提、挑措辞、没复现的、标题里的金额没写进摘要）只进核对记录，用来评估和改进。
 总览
-  每一句对照当天的条目摘要核对。有出入就让模型按清单改写这一句并复核，通过了才替换；
-  改不好的保留原句，其中有硬矛盾的在句末注明。
+  每一句对照当天的条目摘要核对，有出入同样要复现才算。复现的出入让模型按清单改写这一句并复核，
+  通过了才替换；改不好的保留原句，其中有硬矛盾的在句末注明。
 
 每一次判断都写进 data/factcheck/，用来评估它判得准不准。
 核对与改写的提示词写死在本文件，和 improve.JUDGE_SYSTEM 一样属于固定内核，自我改进不能改它。
 """
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
 import time
 import urllib.error
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .llm import parse_json
@@ -35,7 +39,7 @@ from .models import Item
 log = logging.getLogger("rsi_news")
 
 ROUNDS = 2                # 总览里的一句最多改写几轮
-MAX_TOKENS = 900          # 逐个说法列依据，比单条摘要的输出长
+MAX_TOKENS = 1200         # 逐个说法列依据，比单条摘要的输出长
 NOTE_CHARS = 280          # 简报里“核对存疑”后面最多写多少字
 
 # ---- 固定内核：核对与改写提示词，不参与自我改进 ----
@@ -44,7 +48,7 @@ NOTE_CHARS = 280          # 简报里“核对存疑”后面最多写多少字
 # 字段名按字母顺序正好也是这个顺序：有的后端按 JSON Schema 约束输出时会把字段按字母重排。
 CHECK_SYSTEM = """TASK:factcheck
 你是事实核查员。给你一条资讯的原文和一段摘要。把摘要拆成几个说法，逐个到原文里找依据，输出严格 JSON：
-{"claims": [{"claim": "<摘要里的一个说法，照抄>", "evidence": "<原文里最相关的一句，照抄不翻译，不超过 25 个词；找不到写空>", "meaning": "<这句原文的意思，用中文说一遍>", "problem": "<原文的意思和摘要的说法哪里不一样；一样就写无>", "verdict": "<一致、矛盾、没提 三选一>"}]}
+{"claims": [{"claim": "<摘要里的一个说法，照抄>", "evidence": "<原文里最相关的一句，照抄不翻译，不超过 25 个词；找不到写空>", "meaning": "<这句原文的意思，用中文说一遍，一句话>", "problem": "<原文的意思和摘要的说法哪里不一样，一句话；一样就写无>", "verdict": "<一致、矛盾、没提 三选一>"}]}
 拆说法：每个说法只讲一件事。用“并”“且”“同时”连起来的两件事要拆开，例如“某公司营收大涨并计划裁员”拆成“某公司营收大涨”和“某公司计划裁员”。
 三种结论：
 - 矛盾：原文明确说的和摘要不一样。只看四样：是否已经发生（已经做了、正在做、只是计划，三者不能互换）、主体（谁做的、谁说的）、数字和单位、方向（提高还是降低，超过还是不如）。
@@ -61,7 +65,7 @@ CHECK_USER = """<<<原文开始>>>
 
 LINE_SYSTEM = """TASK:linecheck
 你是事实核查员。给你今天的条目清单，以及简报总览里的一句话。这句话每提到一个公司、产品或研究，就对照清单里的对应条目核对一次，输出严格 JSON：
-{"claims": [{"claim": "<这句话对它的说法，照抄>", "evidence": "<清单里对应条目的原话，照抄；找不到写空>", "problem": "<清单的说法和这句话哪里不一样；一样就写无>", "verdict": "<一致、矛盾、没提 三选一>"}]}
+{"claims": [{"claim": "<这句话对它的说法，照抄>", "evidence": "<清单里对应条目的原话，照抄；找不到写空>", "problem": "<清单的说法和这句话哪里不一样，一句话；一样就写无>", "verdict": "<一致、矛盾、没提 三选一>"}]}
 三种结论：
 - 矛盾：清单明确说的和这句话不一样（是否已经发生、主体、数字、方向）。
 - 没提：这句话把某个条目当作某类事情的例子，或者说它做了某件事，而清单里该条目没有这层意思。
@@ -94,7 +98,8 @@ class Issue:
     text: str             # 给人看的一句话
     quote: str = ""       # 模型抄来、并且确实能在原文里找到的原句
     hard: bool = False    # 硬矛盾：有原文依据或由程序核对出来，会进简报；否则只进记录
-    kind: str = ""        # 矛盾 / 没提 / 数字 / 遗漏
+    kind: str = ""        # 矛盾 / 没提 / 措辞（口气犹豫的矛盾）/ 未复现 / 数字 / 遗漏
+    claim: str = ""       # 模型核对的那个说法，用来判断两遍核对说的是不是同一件事
 
 
 @dataclass
@@ -254,13 +259,22 @@ def _ask(llm, system: str, user: str, schema: dict | None = None) -> dict:
             return llm.chat(system, text, json_mode=True, max_tokens=MAX_TOKENS)
     try:
         return parse_json(chat(user))
-    except ValueError:        # 偶发的不完整 JSON，重试一次
-        return parse_json(chat(user + "\n（只输出简短 JSON。）"))
+    except ValueError:        # 偶发的不完整 JSON（多半是写得太长被截断），重试一次
+        raw = chat(user + "\n（只输出简短 JSON。）")
+        try:
+            return parse_json(raw)
+        except ValueError:
+            raise ValueError(f"模型两次都没有给出完整的 JSON，最后一次的结尾：{raw[-80:]!r}") from None
+
+
+# 模型自己都说得犹豫的“矛盾”多半是在挑措辞，不当硬矛盾
+_HEDGE = re.compile("未明确|没有明确|不够明确|隐含|严格对照|严格来说|严格来讲|严格地说|细微|略有|虽然|尽管")
 
 
 def _judge(llm, system: str, user: str, schema: dict, source_key: str, thin: bool = False,
-           skip=None) -> tuple[list[Issue], list]:
-    """模型逐个说法的判断 → (出入, 原始判断)。thin：原文只有标题，这时“没提”就是编的。"""
+           skip=None, hedge: bool = False) -> tuple[list[Issue], list]:
+    """模型逐个说法的判断 → (出入, 原始判断)。thin：原文只有标题，这时“没提”就是编的。
+    hedge：口气犹豫的矛盾不算硬矛盾。"""
     claims = _ask(llm, system, user, schema)["claims"]
     issues = []
     for c in claims:
@@ -273,10 +287,39 @@ def _judge(llm, system: str, user: str, schema: dict, source_key: str, thin: boo
             continue
         found = c["found"] = _quoted(quote, source_key)
         if verdict == "没提":
-            issues.append(Issue(f"“{claim}”：{diff if stated else '原文没提'}", hard=thin, kind="没提"))
+            issues.append(Issue(f"“{claim}”：{diff if stated else '原文没提'}", hard=thin, kind="没提", claim=claim))
         elif stated:              # 判了矛盾却说不出哪里不一样的，不算
-            issues.append(Issue(f"“{claim}”：{diff}", quote if found else "", hard=found, kind="矛盾"))
+            wording = hedge and bool(_HEDGE.search(diff))
+            issues.append(Issue(f"“{claim}”：{diff}", quote if found else "", hard=found and not wording,
+                                kind="措辞" if wording else "矛盾", claim=claim))
     return issues, claims
+
+
+def _same(a: str, b: str) -> bool:
+    """两遍核对说的是不是同一个说法（模型每遍拆句的粒度不完全一样）。"""
+    a, b = _key(a), _key(b)
+    if not a or not b:
+        return False
+    short = min(len(a), len(b))
+    size = difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match(0, len(a), 0, len(b)).size
+    return size >= max(min(short, 4), short // 2)
+
+
+def _confirm(issues: list[Issue], again: list[Issue], soft_too: bool = False) -> list[Issue]:
+    """真错每一遍都会被判出来，误判只是偶尔出现：第一遍的出入要在第二遍里再出现才算数。
+
+    硬矛盾要第二遍也判成硬矛盾才保留；soft_too 时，其余的出入也要再出现，否则同样记成“未复现”。
+    程序核对出来的（数字、遗漏）不用复核。"""
+    out = []
+    for i in issues:
+        if i.kind not in ("数字", "遗漏"):
+            same = [j for j in again if _same(i.claim, j.claim)]
+            if i.hard and not any(j.hard for j in same):
+                i = replace(i, hard=False, kind=i.kind if soft_too and same else "未复现")
+            elif soft_too and not same:
+                i = replace(i, kind="未复现")
+        out.append(i)
+    return out
 
 
 def _note(issues: list[Issue], limit: int = NOTE_CHARS) -> str:
@@ -298,14 +341,26 @@ def check_items(items: list[Item], llm, limit: int, thin: int = 200, record=None
     for it in items:
         name, src = it.title[:50], material(it, limit)
         summary = re.sub(r"^[（(]?仅据标题[）)]?[，,：:；\s]*", "", it.summary)
-        start = time.time()
+        start, recheck = time.time(), None
+
+        def judge():
+            return _judge(llm, CHECK_SYSTEM, CHECK_USER.format(source=src, summary=summary), CHECK_SCHEMA,
+                          _key(src), thin=len(it.content) < thin, hedge=True)
         try:
-            issues, claims = _judge(llm, CHECK_SYSTEM, CHECK_USER.format(source=src, summary=summary),
-                                    CHECK_SCHEMA, _key(src), thin=len(it.content) < thin)
+            issues, claims = judge()
         except Exception as e:
             log.warning("核对失败 %s：%s", name, e)
             res.failed.append(name)
+            if record:
+                record({"kind": "item", "title": it.title, "error": str(e)})
             continue
+        if any(i.hard for i in issues):
+            try:
+                again, recheck = judge()
+            except Exception as e:      # 复核不成，就当没有复现：宁可少标，不标没把握的
+                log.warning("复核失败 %s：%s", name, e)
+                again, recheck = [], [{"error": str(e)}]
+            issues = _confirm(issues, again)
         res.checked += 1
         # 程序核对数字时看全文，不受 limit 限制
         issues = ([Issue(s, hard=True, kind="数字")
@@ -318,7 +373,7 @@ def check_items(items: list[Item], llm, limit: int, thin: int = 200, record=None
             log.info("核对存疑：%s：%s", name, it.check_note)
         res.issues += [(name, i) for i in issues]
         if record:
-            record({"kind": "item", "title": it.title, "summary": it.summary, "claims": claims,
+            record({"kind": "item", "title": it.title, "summary": it.summary, "claims": claims, "recheck": recheck,
                     "issues": [vars(i) for i in issues], "secs": round(time.time() - start, 1)})
     return res
 
@@ -331,23 +386,25 @@ def digest_of(items: list[Item], numbered: bool = False) -> str:
         for n, i in enumerate(items, 1))
 
 
-def _repair(llm, line: str, issues: list[Issue], find, user) -> str | None:
-    """带着问题清单改写总览里的一句，返回通过复核的新句子；改不好返回 None。"""
-    limit = max(300, 2 * len(line))
+def _repair(llm, line: str, issues: list[Issue], find, user) -> tuple[str | None, list]:
+    """带着问题清单改写总览里的一句；新句子核对不出（能复现的）出入才算改好。
+    返回 (新句子或 None, 每次尝试的记录)。"""
+    limit, attempts = max(300, 2 * len(line)), []
     for _ in range(ROUNDS):
-        todo = "\n- ".join(i.text + (f"（清单原话：{i.quote}）" if i.quote else "") for i in issues)
+        ask = user(line) + "\n\n问题：\n- " + "\n- ".join(
+            i.text + (f"（清单原话：{i.quote}）" if i.quote else "") for i in issues)
         try:
-            new = " ".join(str(_ask(llm, LINE_FIX_SYSTEM, user(line) + "\n\n问题：\n- " + todo)["line"]).split())
+            new = " ".join(str(_ask(llm, LINE_FIX_SYSTEM, ask)["line"]).split())
             if not new or new == line or len(new) > limit:
-                return None
-            line, issues = new, find(new)
+                break
+            line, issues = new, [i for i in find(new)[0] if i.kind != "未复现"]
         except Exception as e:
             log.warning("改写失败：%s", e)
-            return None
+            break
+        attempts.append({"text": line, "left": [i.text for i in issues]})
         if not issues:
-            return line
-        log.info("改写后仍有出入：%s：%s", line[:50], "；".join(i.text for i in issues))
-    return None
+            return line, attempts
+    return None, attempts
 
 
 def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[str, Result]:
@@ -361,6 +418,18 @@ def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[
     def judge(text):
         issues, claims = _judge(llm, LINE_SYSTEM, user(text), LINE_SCHEMA, key, skip=_is_guess)
         return [Issue(s, hard=True, kind="数字") for s in number_errors(digest, text)] + issues, claims
+
+    def find(text):
+        """(出入, 第一遍的原始判断, 复核的原始判断)。有出入就再核一遍，没复现的记成“未复现”。"""
+        issues, claims = judge(text)
+        if not any(i.kind != "数字" for i in issues):
+            return issues, claims, None
+        try:
+            again, recheck = judge(text)
+        except Exception as e:
+            log.warning("总览复核失败 %s：%s", text[:50], e)
+            again, recheck = [], [{"error": str(e)}]
+        return _confirm(issues, again, soft_too=True), claims, recheck
     res, out = Result(), []
     for raw in overview.splitlines():
         m = re.match(r"(\s*(?:[-*+]|\d+[.、)])\s+)?(.*)", raw)
@@ -368,18 +437,22 @@ def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[
         if len(line) < 15 or line.startswith("#"):      # 空行、小标题
             out.append(raw)
             continue
-        name = line[:50]
+        name, new, attempts = line[:50], None, []
         try:
-            issues, claims = judge(line)
+            issues, claims, recheck = find(line)
         except Exception as e:
             log.warning("总览核对失败 %s：%s", name, e)
             res.failed.append(name)
             out.append(raw)
+            if record:
+                record({"kind": "line", "line": line, "error": str(e)})
             continue
         res.checked += 1
         res.issues += [(name, i) for i in issues]
-        new = _repair(llm, line, issues, lambda t: judge(t)[0], user) if issues else None
-        hard = [i for i in issues if i.hard]
+        real = [i for i in issues if i.kind != "未复现"]
+        if real:
+            new, attempts = _repair(llm, line, real, find, user)
+        hard = [i for i in real if i.hard]
         if new:
             out.append(head + new)
             res.fixed.append(name)
@@ -390,5 +463,6 @@ def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[
         else:
             out.append(raw)
         if record:
-            record({"kind": "line", "line": line, "claims": claims, "issues": [vars(i) for i in issues], "rewritten": new})
+            record({"kind": "line", "line": line, "claims": claims, "recheck": recheck,
+                    "issues": [vars(i) for i in issues], "attempts": attempts, "rewritten": new})
     return "\n".join(out), res

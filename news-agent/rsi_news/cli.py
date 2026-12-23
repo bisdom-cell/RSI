@@ -65,7 +65,7 @@ def check_facts(cfg, brief: int | None, runs: int = 1) -> int:
     path = cfg.brief_dir / Path(row["path"]).name     # 只取文件名：目录搬过家也能找到
     out = cfg.db_path.parent / "factcheck" / f"check-facts-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     print(f"核对简报 #{bid}（{path.name}）。只显示结果、写核对记录，不改简报和数据库。")
-    start, hits, marked = time.time(), Counter(), items
+    start, hits = time.time(), Counter()
     if hasattr(llm, "describe"):
         recorder(out, brief=bid)({"kind": "backend", "model": llm.name, **llm.describe()})
 
@@ -73,7 +73,8 @@ def check_facts(cfg, brief: int | None, runs: int = 1) -> int:
         state = "没核对成" if res.failed else "改写" if res.fixed else "存疑" if res.doubted else "通过"
         print(f"{state}  {label}", flush=True)
         for _, i in res.issues:
-            print(f"      {'' if i.hard else '（只记录）'}{i.text}" + (f"（原文：{i.quote}）" if i.quote else ""))
+            tag = "" if i.hard else "（复核时没有再判出，只记录）" if i.kind == "未复现" else "（只记录）"
+            print(f"      {tag}{i.text}" + (f"（原文：{i.quote}）" if i.quote else ""))
 
     for run in range(1, runs + 1):
         print(f"\n第 {run} 遍，共 {runs} 遍：" if runs > 1 else "")
@@ -82,15 +83,13 @@ def check_facts(cfg, brief: int | None, runs: int = 1) -> int:
             res = check_items([it], llm, cfg.fulltext_chars, THIN, record)
             hits[n] += bool(res.doubted)
             show(f"{n}. {it.title[:60]}", res)
-        if run == 1:
-            marked = batch
     if runs > 1:
         print("\n各条被判存疑的遍数：" + ("，".join(f"第 {n} 条 {k}/{runs}" for n, k in sorted(hits.items()) if k) or "没有"))
     if path.is_file():
         body = path.read_text(encoding="utf-8").partition("## 今日要点与趋势")[2].partition("\n## ")[0]
-        print("\n总览（对照的是简报里的摘要；被判存疑的条目只算标题）：")
+        print("\n总览（对照的是简报里的摘要）：")
         for line in filter(None, map(str.strip, body.splitlines())):
-            new, res = check_overview(line, marked, llm, recorder(out, brief=bid, run=1))
+            new, res = check_overview(line, items, llm, recorder(out, brief=bid, run=1))
             if res.checked or res.failed:
                 show(line[:60], res)
                 if res.fixed:
