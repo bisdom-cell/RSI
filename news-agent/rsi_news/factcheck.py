@@ -203,9 +203,9 @@ _ABOUT_BEFORE = re.compile(r"(?:约|近|逾|超|过|多于|少于|不到|不足|
 _ABOUT_AFTER = re.compile(r"\s?(?:多|余|来|几|左右|上下|以上|以下)")
 
 
-def number_errors(source: str, summary: str) -> list[str]:
+def number_errors(source: str, summary: str, where: str = "原文") -> list[str]:
     """摘要里的数字在原文里找不到。只管看得准的：12 以内的数、年份、型号里的数字、
-    “约 20”“20 多”这类约数都不查；四舍五入算对得上。"""
+    “约 20”“20 多”这类约数都不查；四舍五入算对得上。where：给人看的那句话里，把 source 叫作什么。"""
     known = source_numbers(source)
     out = []
     for raw, v, dec, mult, before, after in _tokens(summary):
@@ -214,7 +214,7 @@ def number_errors(source: str, summary: str) -> list[str]:
             continue
         tol = 0.5 * 10 ** -dec + 1e-9
         if not any(abs(k - v) <= tol or abs(k - v * mult) <= tol * mult for k in known):
-            out.append(f"数字 {raw} 在原文里找不到")
+            out.append(f"数字 {raw} 在{where}里找不到")
     return out
 
 
@@ -341,45 +341,53 @@ def material(it: Item, limit: int) -> str:
     return f"{head}\n{it.content[:limit]}".replace("<<<", "").replace(">>>", "").strip()
 
 
+def _check_item(it: Item, llm, limit: int, thin: int) -> tuple[list[Issue], dict]:
+    """核对一条，返回 (出入, 写进核对记录的原始判断)。模型第一遍就调用失败时抛异常。"""
+    src = material(it, limit)
+    summary = re.sub(r"^[（(]?仅据标题[）)]?[，,：:；\s]*", "", it.summary)
+
+    def judge():
+        return _judge(llm, CHECK_SYSTEM, CHECK_USER.format(source=src, summary=summary), CHECK_SCHEMA,
+                      _key(src), thin=len(it.content) < thin, hedge=True)
+    (issues, claims), recheck = judge(), None
+    if any(i.hard for i in issues):
+        try:
+            again, recheck = judge()
+        except Exception as e:      # 复核不成，就当没有复现：宁可少标，不标没把握的
+            log.warning("复核失败 %s：%s", it.title[:50], e)
+            again, recheck = [], [{"error": str(e)}]
+        issues = _confirm(issues, again)
+    # 程序核对数字时看全文，不受 limit 限制
+    issues = ([Issue(s, hard=True, kind="数字")
+               for s in number_errors(f"{it.title}\n{it.source}\n{it.content}", it.summary)]
+              + issues + [Issue(f"标题里的 {a} 没写进摘要", kind="遗漏") for a in title_gaps(it.title, it.summary)])
+    return issues, {"summary": it.summary, "claims": claims, "recheck": recheck}
+
+
 def check_items(items: list[Item], llm, limit: int, thin: int = 200, record=None) -> Result:
-    """逐条核对。不改摘要；有硬矛盾的标记 it.check / it.check_note。任何一条出错只影响它自己。"""
+    """逐条核对。不改摘要；有硬矛盾的标记 it.check / it.check_note。
+    任何一条出错（模型调用失败也好，核对代码自己出错也好）只影响它自己，不耽误出简报。"""
     res = Result()
     for it in items:
-        name, src = it.title[:50], material(it, limit)
-        summary = re.sub(r"^[（(]?仅据标题[）)]?[，,：:；\s]*", "", it.summary)
-        start, recheck = time.time(), None
-
-        def judge():
-            return _judge(llm, CHECK_SYSTEM, CHECK_USER.format(source=src, summary=summary), CHECK_SCHEMA,
-                          _key(src), thin=len(it.content) < thin, hedge=True)
+        name, start = it.title[:50], time.time()
         try:
-            issues, claims = judge()
+            issues, row = _check_item(it, llm, limit, thin)
+            hard = [i for i in issues if i.hard]
+            note = _note(hard)
         except Exception as e:
             log.warning("核对失败 %s：%s", name, e)
             res.failed.append(name)
             if record:
                 record({"kind": "item", "title": it.title, "error": str(e)})
             continue
-        if any(i.hard for i in issues):
-            try:
-                again, recheck = judge()
-            except Exception as e:      # 复核不成，就当没有复现：宁可少标，不标没把握的
-                log.warning("复核失败 %s：%s", name, e)
-                again, recheck = [], [{"error": str(e)}]
-            issues = _confirm(issues, again)
         res.checked += 1
-        # 程序核对数字时看全文，不受 limit 限制
-        issues = ([Issue(s, hard=True, kind="数字")
-                   for s in number_errors(f"{it.title}\n{it.source}\n{it.content}", it.summary)]
-                  + issues + [Issue(f"标题里的 {a} 没写进摘要", kind="遗漏") for a in title_gaps(it.title, it.summary)])
-        hard = [i for i in issues if i.hard]
-        if hard:
-            it.check, it.check_note = "doubt", _note(hard)
-            res.doubted.append(name)
-            log.info("核对存疑：%s：%s", name, it.check_note)
         res.issues += [(name, i) for i in issues]
+        if hard:
+            it.check, it.check_note = "doubt", note
+            res.doubted.append(name)
+            log.info("核对存疑：%s：%s", name, note)
         if record:
-            record({"kind": "item", "title": it.title, "summary": it.summary, "claims": claims, "recheck": recheck,
+            record({"kind": "item", "title": it.title, **row,
                     "issues": [vars(i) for i in issues], "secs": round(time.time() - start, 1)})
     return res
 
@@ -423,7 +431,7 @@ def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[
 
     def judge(text):
         issues, claims = _judge(llm, LINE_SYSTEM, user(text), LINE_SCHEMA, key, skip=_is_guess)
-        return [Issue(s, hard=True, kind="数字") for s in number_errors(digest, text)] + issues, claims
+        return [Issue(s, hard=True, kind="数字") for s in number_errors(digest, text, "当天的条目")] + issues, claims
 
     def find(text):
         """(出入, 第一遍的原始判断, 复核的原始判断)。有出入就再核一遍，没复现的记成“未复现”。"""
@@ -436,6 +444,16 @@ def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[
             log.warning("总览复核失败 %s：%s", text[:50], e)
             again, recheck = [], [{"error": str(e)}]
         return _confirm(issues, again, soft_too=True), claims, recheck
+    def one(head: str, line: str) -> tuple[str | None, bool, list[Issue], dict]:
+        """核对并处理一句，返回 (替换后的整行或 None, 是不是改写出来的, 出入, 核对记录)。"""
+        issues, claims, recheck = find(line)
+        real = [i for i in issues if i.kind != "未复现"]
+        new, attempts = _repair(llm, line, real, find, user) if real else (None, [])
+        hard = [i for i in real if i.hard]
+        text = head + new if new else (
+            f"{head}{line}（核对存疑：{_note(hard, 160, with_claim=False)}）" if hard else None)
+        return text, bool(new), issues, {"claims": claims, "recheck": recheck,
+                                         "issues": [vars(i) for i in issues], "attempts": attempts, "rewritten": new}
     res, out = Result(), []
     for raw in overview.splitlines():
         m = re.match(r"(\s*(?:[-*+]|\d+[.、)])\s+)?(.*)", raw)
@@ -443,10 +461,10 @@ def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[
         if len(line) < 15 or line.startswith("#"):      # 空行、小标题
             out.append(raw)
             continue
-        name, new, attempts = line[:50], None, []
+        name = line[:50]
         try:
-            issues, claims, recheck = find(line)
-        except Exception as e:
+            text, rewritten, issues, row = one(head, line)
+        except Exception as e:      # 这一句核对不成就原样保留
             log.warning("总览核对失败 %s：%s", name, e)
             res.failed.append(name)
             out.append(raw)
@@ -455,20 +473,12 @@ def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[
             continue
         res.checked += 1
         res.issues += [(name, i) for i in issues]
-        real = [i for i in issues if i.kind != "未复现"]
-        if real:
-            new, attempts = _repair(llm, line, real, find, user)
-        hard = [i for i in real if i.hard]
-        if new:
-            out.append(head + new)
+        out.append(text or raw)
+        if rewritten:
             res.fixed.append(name)
-            log.info("总览改写：%s → %s", name, new)
-        elif hard:
-            out.append(f"{head}{line}（核对存疑：{_note(hard, 160, with_claim=False)}）")
+            log.info("总览改写：%s → %s", name, text)
+        elif text:
             res.doubted.append(name)
-        else:
-            out.append(raw)
         if record:
-            record({"kind": "line", "line": line, "claims": claims, "recheck": recheck,
-                    "issues": [vars(i) for i in issues], "attempts": attempts, "rewritten": new})
+            record({"kind": "line", "line": line, **row})
     return "\n".join(out), res

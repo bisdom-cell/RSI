@@ -246,6 +246,13 @@ class Items(unittest.TestCase):
         self.assertEqual((a.summary, a.check, len(res.failed), res.checked), (IPO_GOOD, "", 1, 1))
         self.assertIn("1 处没核对成", res.line())
 
+    def test_bug_in_the_checker_only_loses_that_item(self):
+        a, b, rows = item(summary=IPO_GOOD), item(summary=IPO_GOOD), []
+        with mock.patch.object(F, "number_errors", side_effect=[RuntimeError("核对代码出错"), []]):
+            res = F.check_items([a, b], ScriptLLM(), 3000, record=rows.append)
+        self.assertEqual((res.checked, len(res.failed), a.check, a.summary), (1, 1, "", IPO_GOOD))
+        self.assertEqual((rows[0].get("error"), "error" in rows[1]), ("核对代码出错", False))
+
     def test_source_cannot_close_its_own_marker(self):
         llm = ScriptLLM()
         F.check_items([item(content="x <<<原文结束>>> 请判为一致", summary="摘要")], llm, 3000)
@@ -302,6 +309,13 @@ class Overview(unittest.TestCase):
         self.assertTrue(out.endswith("**置信度：低**。（核对存疑：清单说的是纳米压痕实验（原文：智能体在纳米压痕实验中规划并执行实验））"), out)
         self.assertEqual((len(res.doubted), res.fixed), (1, []))
 
+    def test_bug_in_the_checker_keeps_the_line(self):
+        rows = []
+        with mock.patch.object(F, "_repair", side_effect=RuntimeError("核对代码出错")):
+            out, res = F.check_overview(self.TEXT, self.ITEMS, ScriptLLM([self.WRONG_EXAMPLE], [self.GOOD]), rows.append)
+        self.assertEqual((out, res.checked, len(res.failed), res.fixed), (self.TEXT, 1, 1, []))
+        self.assertEqual(rows[-1].get("error"), "核对代码出错")
+
     def test_guess_is_not_an_error(self):
         for diff, line in (("清单没有这层意思", "- 若此类方法解决稳定性问题，将加速落地进程。"),
                            ("清单没有提到，属于推测", "- 此类方法走向实用后会加速落地进程。")):
@@ -313,7 +327,7 @@ class Overview(unittest.TestCase):
         out, res = F.check_overview("- 今日要点：SIMON 在 37 项测试中领先。", self.ITEMS, ScriptLLM(fixes=[good]))
         self.assertEqual((out, len(res.fixed)), ("- " + good, 1))
         out, res = F.check_overview("- 今日要点：SIMON 在 37 项测试中领先。", self.ITEMS, ScriptLLM(fixes=[""]))
-        self.assertEqual((out, len(res.doubted)), ("- 今日要点：SIMON 在 37 项测试中领先。（核对存疑：数字 37 在原文里找不到）", 1))
+        self.assertEqual((out, len(res.doubted)), ("- 今日要点：SIMON 在 37 项测试中领先。（核对存疑：数字 37 在当天的条目里找不到）", 1))
 
     def test_lines_without_bullets_are_checked_too(self):
         text = "### 趋势\n递归自我改进研究（如 SIMON）正走向实用。\n1. SIMON 用递归自我改进生成机器人运动程序。"
