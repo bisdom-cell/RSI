@@ -299,8 +299,7 @@ class Overview(unittest.TestCase):
 
     def test_unfixable_contradiction_is_kept_and_marked(self):
         out, res = F.check_overview(self.TEXT, self.ITEMS, ScriptLLM([self.CONTRADICTION], ["还是提到 Nanoindentation 的句子"]))
-        self.assertTrue(out.endswith("**置信度：低**。（核对存疑：“趋势观察：递归自我改进研”：清单说的是纳米压痕实验"
-                                     "（原文：智能体在纳米压痕实验中规划并执行实验））"), out)
+        self.assertTrue(out.endswith("**置信度：低**。（核对存疑：清单说的是纳米压痕实验（原文：智能体在纳米压痕实验中规划并执行实验））"), out)
         self.assertEqual((len(res.doubted), res.fixed), (1, []))
 
     def test_guess_is_not_an_error(self):

@@ -324,9 +324,13 @@ def _confirm(issues: list[Issue], again: list[Issue], soft_too: bool = False) ->
     return out
 
 
-def _note(issues: list[Issue], limit: int = NOTE_CHARS) -> str:
-    """写进简报的疑点。去掉能拼出链接、图片和标签的符号。"""
-    s = "；".join(i.text + (f"（原文：{i.quote}）" if i.quote else "") for i in issues)
+def _note(issues: list[Issue], limit: int = NOTE_CHARS, with_claim: bool = True) -> str:
+    """写进简报的疑点。去掉能拼出链接、图片和标签的符号。
+    with_claim=False：不重复被核对的说法（总览里它就是这一句本身），只写哪里不对。"""
+    def said(i: Issue) -> str:
+        head = f"“{i.claim}”："
+        return i.text[len(head):] if not with_claim and i.claim and i.text.startswith(head) else i.text
+    s = "；".join(said(i) + (f"（原文：{i.quote}）" if i.quote else "") for i in issues)
     s = re.sub(r"[\[\]<>`]", "", s)
     return s if len(s) <= limit else s[:limit - 1] + "…"
 
@@ -460,7 +464,7 @@ def check_overview(overview: str, items: list[Item], llm, record=None) -> tuple[
             res.fixed.append(name)
             log.info("总览改写：%s → %s", name, new)
         elif hard:
-            out.append(f"{head}{line}（核对存疑：{_note(hard, 120)}）")
+            out.append(f"{head}{line}（核对存疑：{_note(hard, 160, with_claim=False)}）")
             res.doubted.append(name)
         else:
             out.append(raw)
