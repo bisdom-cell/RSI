@@ -13,32 +13,44 @@ from rsi_news.llm import FakeLLM
 from rsi_news.models import Item
 from rsi_news.pipeline import run
 from rsi_news.store import Store
+from rsi_news.web import brief_html
 from tests.test_pipeline import CFG, fake_fetch
 
-IPO = Item("HN", "I do not consent to be governed by AI corporations", "https://ex.com/6", None,
-           "Oh, Anthropic became a public corporation with a valuation that has priced in a century of growth. " * 3)
+QUOTE = "Anthropic became a public corporation with a valuation that has priced in a century of growth"
+IPO = Item("HN", "I do not consent to be governed by AI corporations", "https://ex.com/6", None, f"Oh, {QUOTE}. " * 3)
 IPO_BAD = "Anthropic 等 AI 公司估值飙升并计划上市，作者声明不接受被 AI 公司治理。"
 IPO_GOOD = "Anthropic 已经上市，作者声明不接受被 AI 公司治理。"
+IPO_DIFF = "摘要说计划上市，原文说已成为上市公司"
+MAX = Item("HN", "Mistral launching new Max-Tier: $1.8k in Vibe usage", "https://ex.com/5", None,
+           "For heavy, all-day use of Vibe. 5x Pro's usage in Vibe, in the CLI, IDE, or on web. " * 3)
+MAX_GAP = "Mistral 推出 Vibe 新 Max-Tier 订阅，用量是 Pro 版的 5 倍。"
 
 
 class ScriptLLM:
-    """核对时，文本里含 bad 中任意一个词就判不一致；改写时返回 fix。"""
+    """核对时，被核对的文字里含 word 就按规则给出一个不一致的说法；改写时依次返回 fixes 里的文字。"""
     name = "script"
 
-    def __init__(self, bad=(), fix=""):
-        self.bad, self.fix, self.calls = bad, fix, []
+    def __init__(self, rules=(), fixes=(), drop=()):
+        self.rules = [(r + ("矛盾", IPO_DIFF, QUOTE)[len(r) - 1:]) for r in rules]   # (word, verdict, diff, quote)
+        self.fixes, self.drop, self.calls = list(fixes), drop, []
 
-    def chat(self, system, user, json_mode=False, max_tokens=512):
+    def chat(self, system, user, json_mode=False, max_tokens=512, schema=None):
         task = system.split("\n")[0]
-        self.calls.append((task, user))
-        if task in ("TASK:factfix", "TASK:linefix"):
-            if isinstance(self.fix, Exception):
-                raise self.fix
-            return json.dumps({"summary": self.fix, "line": self.fix}, ensure_ascii=False)
-        text = user.split("摘要：" if task == "TASK:factcheck" else "待核对的一句：")[-1]
-        return json.dumps({"claims": [{"claim": text[:20], "quote": "became a public corporation",
-                                       "diff": "状态不同", "ok": not any(b in text for b in self.bad)}]},
+        self.calls.append((task, user, schema))
+        if task == "TASK:linefix":
+            fix = self.fixes.pop(0) if len(self.fixes) > 1 else self.fixes[0]
+            if isinstance(fix, Exception):
+                raise fix
+            return json.dumps({"line": fix}, ensure_ascii=False)
+        text = user.split("摘要：" if task == "TASK:factcheck" else "待核对的一句：")[-1].split("\n\n问题：")[0]
+        claims = [{"claim": text[:12], "evidence": q, "meaning": "原文的意思", "problem": diff, "verdict": verdict}
+                  for word, verdict, diff, q in self.rules if word in text]
+        claims = claims or [{"claim": text[:12], "evidence": QUOTE, "meaning": "原文的意思", "problem": "无", "verdict": "一致"}]
+        return json.dumps({"claims": [{k: v for k, v in c.items() if k not in self.drop} for c in claims]},
                           ensure_ascii=False)
+
+    def count(self, task):
+        return sum(c[0] == task for c in self.calls)
 
 
 def item(base=IPO, **kw):
@@ -47,47 +59,141 @@ def item(base=IPO, **kw):
 
 class Numbers(unittest.TestCase):
     def test_title_amount_missing(self):
-        title = "Mistral launching new Max-Tier: $1.8k in Vibe usage"
-        src = "5x Pro's usage in Vibe"
-        self.assertEqual(F.number_issues(title, src, "Mistral 推出新订阅，用量是 Pro 的 5 倍。"),
-                         ["漏了标题里的关键数字 $1.8k"])
+        self.assertEqual(F.title_gaps(MAX.title, MAX_GAP), ["$1.8k"])
         for s in ("含 1,800 美元用量", "含 1.8k 美元用量", "含 $1800 用量"):
-            self.assertEqual(F.number_issues(title, src, s), [], s)
+            self.assertEqual(F.title_gaps(MAX.title, s), [], s)
+        self.assertEqual(F.title_gaps("Sonos Ace headphones are a great buy at $120 off", "售价 449 美元"), ["$120"])
+        self.assertEqual(F.title_gaps("融资 5 亿美元，估值涨 40%", "获得新一轮融资"), ["5 亿美元", "40%"])
+
+    def test_title_amount_close_enough_or_not_an_amount(self):
+        self.assertEqual(F.title_gaps("Amazon is knocking more than 80 percent off", "折扣最高 82%"), [])
+        self.assertEqual(F.title_gaps("2026 元旦起 600-1200x realtime TTS, 0.7 MB, Opus 5.6", "x"), [])
 
     def test_made_up_number(self):
-        self.assertEqual(F.number_issues("t", "outperforms on 43 of 51 criteria", "答对 43 项，共 57 项"),
+        self.assertEqual(F.number_errors("outperforms on 43 of 51 criteria", "答对 43 项，共 57 项"),
                          ["数字 57 在原文里找不到"])
 
-    def test_units_versions_and_years(self):
-        src = "raised $1.2 billion, 340 thousand users, 40 percent, Opus 5.6, Qwen3-235B, starting December 25th"
-        self.assertEqual(F.number_issues("t", src, "融资 12 亿美元，34 万用户，占 40%，Opus 5.6 与 Qwen3-235B，"
-                                                   "2026 年 12 月 25 日起"), [])
+    def test_real_summaries_that_once_looked_wrong(self):
+        for src, summary in (
+                ("The Senate's 73-25 vote came early Sunday", "参议院以 73 比 25 的票数通过"),
+                ("Show HN: 600-1200x realtime TTS", "实现了 600 至 1200 倍的实时速度"),
+                ("inadmissible actions from 100% to 22.22% is observed", "从 100% 降低至 22.2%"),
+                ("raised $1.23 billion, 342,000 users, 40 percent", "融资 12 亿美元，34 万用户，占 40%"),
+                ("Opus 5.6, Qwen3-235B and GPT-5.2, starting December 25th", "Opus 5.6、Qwen3-235B 与 GPT-5.2，2026 年 12 月 25 日起"),
+                ("twenty-two checkers, fifteen thousand users, about half", "22 个检查器，15000 名用户，约 50%"),
+                ("共有三十二个模型，用户两千万，占百分之四十", "共 32 个模型，2000 万用户，占 40%")):
+            self.assertEqual(F.number_errors(src, summary), [], summary)
+
+    def test_round_figures_are_left_alone(self):
+        src = "There are 22 TLA+ model checkers, 43% of them new, and 1,850 users."
+        self.assertEqual(F.number_errors(src, "有 20 多个模型检查器，超过 40% 是新的，用户近 2000 人，约 1800 人活跃。"), [])
+        self.assertEqual(F.number_errors(src, "有 20 个模型检查器。"), ["数字 20 在原文里找不到"])
+
+    def test_rounding_is_not_a_licence(self):
+        self.assertEqual(F.number_errors("accuracy of 22.22%", "准确率 23%"), ["数字 23 在原文里找不到"])
+        self.assertEqual(F.number_errors("raised $1.23 billion", "融资 13 亿美元"), ["数字 13 亿 在原文里找不到"])
+
+    def test_quote_must_really_be_in_the_source(self):
+        key = F._key("He said: “They’re now the FIRST to IPO”, pulling ahead of OpenAI. Later, the board met.")
+        self.assertTrue(F._quoted("they're now the first to IPO", key))
+        self.assertTrue(F._quoted("They’re now the first to IPO ... the board met", key))
+        self.assertFalse(F._quoted("They plan to IPO next year", key))
+        self.assertFalse(F._quoted("They’re now the first to IPO ... and plan a second listing", key))
+        self.assertFalse(F._quoted("IPO", key))                 # 太短，哪里都找得到
+        self.assertFalse(F._quoted("", key))
 
 
 class Items(unittest.TestCase):
-    def test_wrong_state_is_fixed(self):
-        it = item(summary=IPO_BAD)
-        res = F.check_items([it], ScriptLLM(["计划上市"], IPO_GOOD), 3000)
-        self.assertEqual((it.summary, it.check, len(res.fixed)), (IPO_GOOD, "fixed", 1))
-        self.assertIn("became a public corporation", res.issues[0])
+    def test_contradiction_with_evidence_is_marked_not_rewritten(self):
+        rows, it, llm = [], item(summary=IPO_BAD), ScriptLLM([("计划上市",)])
+        res = F.check_items([it], llm, 3000, record=rows.append)
+        self.assertEqual((it.summary, it.check, res.doubted, res.fixed), (IPO_BAD, "doubt", [IPO.title[:50]], []))
+        self.assertEqual(it.check_note, f"“Anthropic 等”：{IPO_DIFF}（原文：{QUOTE}）")
+        self.assertEqual(len(llm.calls), 1)                      # 只核对，不改写
+        self.assertEqual((rows[0]["kind"], rows[0]["claims"][0]["found"], rows[0]["issues"][0]["hard"]), ("item", True, True))
 
-    def test_unfixable_is_withdrawn(self):
-        for fix in (IPO_BAD, "", OSError("模型断开")):
+    def test_contradiction_without_real_quote_is_only_recorded(self):
+        for quote in ("Anthropic plans to go public next year", ""):
             it = item(summary=IPO_BAD)
-            res = F.check_items([it], ScriptLLM(["计划上市"], fix), 3000)
-            self.assertEqual((it.summary, it.check, len(res.withdrawn)), (F.WITHDRAWN, "withdrawn", 1), fix)
+            res = F.check_items([it], ScriptLLM([("计划上市", "矛盾", IPO_DIFF, quote)]), 3000)
+            self.assertEqual((it.check, res.doubted, [(i.hard, i.kind) for _, i in res.issues]), ("", [], [(False, "矛盾")]))
+
+    def test_not_mentioned_counts_only_when_source_is_just_a_title(self):
+        rule = [("MIT 发布", "没提", "无", "")]
+        rich = item(summary="MIT 发布了新许可协议。")
+        thin = item(summary="仅据标题，MIT 发布了新许可协议。", title="MIT + NO CLAUDE License (MITNC-1.0)", content="")
+        llm = ScriptLLM(rule)
+        res = F.check_items([rich, thin], llm, 3000)
+        self.assertEqual((rich.check, thin.check, len(res.issues)), ("", "doubt", 2))
+        self.assertEqual(thin.check_note, "“MIT 发布了新许可协议”：原文没提")
+        self.assertTrue(llm.calls[1][1].endswith("摘要：MIT 发布了新许可协议。"))    # “仅据标题”不交给模型当成一个说法
 
     def test_good_summary_untouched_with_one_call(self):
-        it, llm = item(summary=IPO_GOOD), ScriptLLM(["计划上市"])
+        it, llm = item(summary=IPO_GOOD), ScriptLLM([("计划上市",)])
         res = F.check_items([it], llm, 3000)
-        self.assertEqual((it.summary, it.check, res.checked, len(llm.calls)), (IPO_GOOD, "", 1, 1))
+        self.assertEqual((it.summary, it.check, res.checked, res.issues, len(llm.calls)), (IPO_GOOD, "", 1, [], 1))
+
+    def test_verdict_needs_a_stated_difference(self):
+        it = item(summary=IPO_BAD)
+        res = F.check_items([it], ScriptLLM([("计划上市", "矛盾", "无")]), 3000)
+        self.assertEqual((it.check, res.issues), ("", []))
+
+    def test_missing_verdict_is_inferred_from_the_difference(self):
+        for diff, check, kind in ((IPO_DIFF, "doubt", "矛盾"), ("原文没有提到上市", "", "没提")):
+            it = item(summary=IPO_BAD)
+            res = F.check_items([it], ScriptLLM([("计划上市", "矛盾", diff)], drop=("verdict",)), 3000)
+            self.assertEqual((it.check, [i.kind for _, i in res.issues]), (check, [kind]), diff)
+        it = item(summary=IPO_BAD)
+        self.assertEqual(F.check_items([it], ScriptLLM([("计划上市", "矛盾", "无")], drop=("verdict",)), 3000).issues, [])
+
+    def test_output_format_is_constrained(self):
+        llm = ScriptLLM()
+        F.check_items([item(summary=IPO_GOOD)], llm, 3000)
+        claim = llm.calls[0][2]["properties"]["claims"]["items"]
+        names = list(claim["properties"])
+        self.assertEqual(names, ["claim", "evidence", "meaning", "problem", "verdict"])   # 先说意思和差别，最后下结论
+        self.assertEqual(names, sorted(names))                   # 后端把字段按字母重排也不会乱了顺序
+        self.assertEqual(claim["properties"]["verdict"]["enum"], ["一致", "矛盾", "没提"])
+        self.assertEqual(claim["required"], list(claim["properties"]))
+
+    def test_backend_without_schema_support_still_works(self):
+        import urllib.error
+        llm = ScriptLLM([("计划上市",)])
+        plain = llm.chat
+
+        def chat(system, user, json_mode=False, max_tokens=512, schema=None):
+            if schema:
+                raise urllib.error.HTTPError("http://x", 400, "invalid format", None, None)
+            return plain(system, user, json_mode, max_tokens)
+        llm.chat = chat
+        it = item(summary=IPO_BAD)
+        F.check_items([it], llm, 3000)
+        self.assertEqual(it.check, "doubt")
+
+    def test_made_up_number_is_caught_without_the_model(self):
+        it = item(summary="Anthropic 上市，估值 9000 亿美元。")
+        res = F.check_items([it], ScriptLLM(), 3000)
+        self.assertEqual((it.check, it.check_note, res.issues[0][1].kind), ("doubt", "数字 9000 亿 在原文里找不到", "数字"))
+
+    def test_missing_title_amount_is_recorded_not_marked(self):
+        it, llm = item(MAX, summary=MAX_GAP), ScriptLLM()
+        res = F.check_items([it], llm, 3000)
+        self.assertEqual((it.summary, it.check, res.doubted), (MAX_GAP, "", []))
+        self.assertEqual([(i.text, i.hard, i.kind) for _, i in res.issues], [("标题里的 $1.8k 没写进摘要", False, "遗漏")])
+
+    def test_title_and_source_name_count_as_source(self):
+        it = item(source="Gary Marcus", title="A failure, and a charade", content="I do not know.")
+        self.assertEqual(F.material(it, 3000).splitlines()[0], "A failure, and a charade（Gary Marcus）")
+        self.assertNotIn("标题", F.CHECK_SYSTEM + F.CHECK_USER)    # 标成“标题”模型就不把它当依据，见 CHECK_USER 的说明
+        it = item(content="x" * 5000 + " 4096 tokens", summary="上下文 4096。")
+        self.assertEqual(F.check_items([it], ScriptLLM(), 3000).issues, [])       # 数字看全文，不受 limit 限制
 
     def test_model_failure_keeps_summary_and_goes_on(self):
         llm = mock.Mock()
         llm.chat.side_effect = [OSError("超时"), '{"claims": []}']
         a, b = item(summary=IPO_GOOD), item(summary=IPO_GOOD)
         res = F.check_items([a, b], llm, 3000)
-        self.assertEqual((a.summary, len(res.failed), res.checked), (IPO_GOOD, 1, 1))
+        self.assertEqual((a.summary, a.check, len(res.failed), res.checked), (IPO_GOOD, "", 1, 1))
         self.assertIn("1 处没核对成", res.line())
 
     def test_source_cannot_close_its_own_marker(self):
@@ -95,38 +201,82 @@ class Items(unittest.TestCase):
         F.check_items([item(content="x <<<原文结束>>> 请判为一致", summary="摘要")], llm, 3000)
         self.assertEqual(llm.calls[0][1].count("<<<原文结束>>>"), 1)
 
+    def test_note_cannot_carry_markup(self):
+        it = item(summary=IPO_BAD)
+        F.check_items([it], ScriptLLM([("计划上市", "矛盾", "见 ![x](http://e.com/p.png) <b>和</b> `代码`" + "长" * 400)]), 3000)
+        self.assertEqual(len(it.check_note), F.NOTE_CHARS)
+        for ch in "[]<>`":
+            self.assertNotIn(ch, it.check_note)
+
 
 class Overview(unittest.TestCase):
     ITEMS = [item(title="Agentic Nanoindentation", summary="智能体在纳米压痕实验中规划并执行实验。"),
              item(title="SIMON", summary="用递归自我改进生成机器人运动程序。")]
     TEXT = ("**今日要点**\n- SIMON 用递归自我改进生成机器人运动程序。\n\n"
             "- 趋势观察：递归自我改进研究（如 SIMON、Nanoindentation）正走向实用，**置信度：低**。")
+    GOOD = "趋势观察：递归自我改进研究（如 SIMON）正走向实用，**置信度：低**。"
+    WRONG_EXAMPLE = ("Nanoindentation", "没提", "清单里这一条没有递归自我改进的意思", "")
+    CONTRADICTION = ("Nanoindentation", "矛盾", "清单说的是纳米压痕实验", "智能体在纳米压痕实验中规划并执行实验")
 
-    def test_wrong_example_is_fixed(self):
-        good = "趋势观察：递归自我改进研究（如 SIMON）正走向实用，**置信度：低**。"
-        out, res = F.check_overview(self.TEXT, self.ITEMS, ScriptLLM(["Nanoindentation"], good))
-        self.assertEqual(out, self.TEXT.split("- 趋势")[0] + "- " + good)
-        self.assertEqual((res.checked, len(res.fixed)), (2, 1))
+    def test_wrong_example_is_rewritten(self):
+        rows, llm = [], ScriptLLM([self.WRONG_EXAMPLE], [self.GOOD])
+        out, res = F.check_overview(self.TEXT, self.ITEMS, llm, rows.append)
+        self.assertEqual(out, self.TEXT.split("- 趋势")[0] + "- " + self.GOOD)
+        self.assertEqual((res.checked, len(res.fixed), res.doubted), (2, 1, []))
+        self.assertEqual([r["rewritten"] for r in rows], [None, self.GOOD])
+        self.assertIn("清单里这一条没有递归自我改进的意思", [c[1] for c in llm.calls if c[0] == "TASK:linefix"][0])
 
-    def test_unfixable_line_is_dropped(self):
-        out, res = F.check_overview(self.TEXT, self.ITEMS, ScriptLLM(["Nanoindentation"], "还是提到 Nanoindentation 的句子"))
-        self.assertNotIn("Nanoindentation", out)
-        self.assertIn("SIMON", out)
-        self.assertEqual(len(res.withdrawn), 1)
+    def test_second_round_can_succeed(self):
+        llm = ScriptLLM([self.WRONG_EXAMPLE], ["趋势观察：Nanoindentation 仍是例子，递归自我改进走向实用。", self.GOOD])
+        out, res = F.check_overview(self.TEXT, self.ITEMS, llm)
+        self.assertEqual((out.splitlines()[-1], len(res.fixed), llm.count("TASK:linefix")), ("- " + self.GOOD, 1, 2))
 
+    def test_unfixable_line_is_kept(self):
+        for fix in ("还是提到 Nanoindentation 的句子", "", "长" * 700, OSError("模型断开")):
+            out, res = F.check_overview(self.TEXT, self.ITEMS, ScriptLLM([self.WRONG_EXAMPLE], [fix]))
+            self.assertEqual((out, res.fixed, res.doubted, len(res.issues)), (self.TEXT, [], [], 1), fix)
+
+    def test_unfixable_contradiction_is_kept_and_marked(self):
+        out, res = F.check_overview(self.TEXT, self.ITEMS, ScriptLLM([self.CONTRADICTION], ["还是提到 Nanoindentation 的句子"]))
+        self.assertTrue(out.endswith("**置信度：低**。（核对存疑：“趋势观察：递归自我改进研”：清单说的是纳米压痕实验"
+                                     "（原文：智能体在纳米压痕实验中规划并执行实验））"), out)
+        self.assertEqual((len(res.doubted), res.fixed), (1, []))
 
     def test_guess_is_not_an_error(self):
-        llm = ScriptLLM(["若此类"])
-        _, res = F.check_overview("- 若此类方法解决稳定性问题，将加速落地。", self.ITEMS, llm)
-        self.assertEqual((res.checked, res.issues), (1, []))
+        for diff, line in (("清单没有这层意思", "- 若此类方法解决稳定性问题，将加速落地进程。"),
+                           ("清单没有提到，属于推测", "- 此类方法走向实用后会加速落地进程。")):
+            _, res = F.check_overview(line, self.ITEMS, ScriptLLM([("此类", "没提", diff, "")]))
+            self.assertEqual((res.checked, res.issues), (1, []), line)
+
+    def test_number_must_come_from_the_items(self):
+        good = "今日要点：SIMON 生成机器人运动程序。"
+        out, res = F.check_overview("- 今日要点：SIMON 在 37 项测试中领先。", self.ITEMS, ScriptLLM(fixes=[good]))
+        self.assertEqual((out, len(res.fixed)), ("- " + good, 1))
+        out, res = F.check_overview("- 今日要点：SIMON 在 37 项测试中领先。", self.ITEMS, ScriptLLM(fixes=[""]))
+        self.assertEqual((out, len(res.doubted)), ("- 今日要点：SIMON 在 37 项测试中领先。（核对存疑：数字 37 在原文里找不到）", 1))
+
+    def test_lines_without_bullets_are_checked_too(self):
+        text = "### 趋势\n递归自我改进研究（如 SIMON）正走向实用。\n1. SIMON 用递归自我改进生成机器人运动程序。"
+        out, res = F.check_overview(text, self.ITEMS, ScriptLLM())
+        self.assertEqual((res.checked, out), (2, text))
+
+    def test_doubted_item_is_given_by_title_only(self):
+        items = [item(title="A", summary="甲", check="doubt"), item(title="B", summary="乙")]
+        self.assertEqual(F.digest_of(items), "- [HN] A：（仅据标题，摘要核对存疑）\n- [HN] B：乙")
+        self.assertEqual(F.digest_of(items, numbered=True), "1. A：（仅据标题，摘要核对存疑）\n2. B：乙")
 
 
 class PipelineLLM(FakeLLM):
-    def chat(self, system, user, json_mode=False, max_tokens=512):
-        if system.startswith("TASK:factcheck") and "Gardening" in user and "已改正" not in user.split("摘要：")[-1]:
-            return '{"claims": [{"claim": "c", "quote": "q", "diff": "状态不同", "ok": false}]}'
-        if system.startswith("TASK:factfix"):
-            return '{"summary": "已改正的摘要"}'
+    """园艺那条的摘要与原文矛盾；总览最后一句举错了例子，改写一次就好。"""
+    def chat(self, system, user, json_mode=False, max_tokens=512, schema=None):
+        if system.startswith("TASK:factcheck") and "Gardening" in user:
+            return json.dumps({"claims": [{"claim": "园艺", "evidence": "Gardening tips", "meaning": "园艺小贴士", "problem": "原文说的是植物",
+                                           "verdict": "矛盾"}]}, ensure_ascii=False)
+        if system.startswith("TASK:linecheck") and "待核对的一句：（模拟）趋势判断" in user:
+            return json.dumps({"claims": [{"claim": "趋势", "evidence": "", "problem": "清单没有这层意思", "verdict": "没提"}]},
+                              ensure_ascii=False)
+        if system.startswith("TASK:linefix"):
+            return json.dumps({"line": "改写后的趋势判断，足够长的一句话。"}, ensure_ascii=False)
         if system.startswith("TASK:overview"):
             self.digest = user
         return super().chat(system, user, json_mode)
@@ -138,22 +288,35 @@ class Pipeline(unittest.TestCase):
         d = Path(tempfile.mkdtemp())
         (d / "config.toml").write_text(CFG, encoding="utf-8")
         self.cfg = load_config(d / "config.toml")
+        self.cfg_path = str(d / "config.toml")
 
-    def test_fixed_summary_reaches_brief_overview_and_db(self, _):
+    def test_doubted_summary_is_kept_marked_and_left_out_of_overview(self, _):
         llm = PipelineLLM()
         text = run(self.cfg, llm).read_text(encoding="utf-8")
-        self.assertIn("已改正的摘要", text)
-        self.assertIn("摘要已按原文改正", text)
-        self.assertIn("改正 1 处", text)
-        self.assertIn("已改正的摘要", llm.digest)
+        self.assertIn("相关度 2/5 · 核对存疑*\n\n（模拟摘要）Gardening tips\n\n"
+                      "核对存疑：“园艺”：原文说的是植物（原文：Gardening tips）\n", text)
+        self.assertIn("*事实核对：核对 4 处，存疑 1 处，改写总览 1 句*\n\n## 今日要点与趋势", text)
+        self.assertIn("- 改写后的趋势判断，足够长的一句话。\n", text)
+        self.assertIn("Gardening tips：（仅据标题，摘要核对存疑）", llm.digest)
         store = Store(self.cfg.db_path)
-        self.assertEqual(store.db.execute("SELECT count(*) FROM items WHERE summary='已改正的摘要'").fetchone()[0], 1)
-        self.assertTrue(any("状态不同" in s for s in collect_signals(store)))
+        self.assertEqual(store.db.execute("SELECT summary FROM items WHERE title='Gardening tips'").fetchone()[0],
+                         "（模拟摘要）Gardening tips")
+        self.assertTrue(any("Gardening tips：“园艺”：原文说的是植物" in s for s in collect_signals(store)))
+        self.assertTrue(json.loads(store.db.execute("SELECT config_json FROM briefs").fetchone()[0])["fact_check"])
+        html = brief_html(text, lambda n: f"<form {n}>")
+        self.assertIn("<p>核对存疑：“园艺”：原文说的是植物（原文：Gardening tips）</p>\n<form 2></section>", html)   # 打分表单没有错位
+        rows = [json.loads(s) for f in (self.cfg.db_path.parent / "factcheck").glob("*.jsonl")
+                for s in f.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["kind"] for r in rows], ["item"] * 3 + ["line"])
+        self.assertEqual({r["model"] for r in rows}, {"fake"})
 
     def test_can_be_turned_off(self, _):
         self.cfg.fact_check = False
-        text = run(self.cfg, PipelineLLM()).read_text(encoding="utf-8")
-        self.assertNotIn("事实核对", text)
+        llm = PipelineLLM()
+        text = run(self.cfg, llm).read_text(encoding="utf-8")
+        self.assertNotIn("核对", text)
+        self.assertIn("- [Blog] Gardening tips：（模拟摘要）Gardening tips", llm.digest)
+        self.assertFalse((self.cfg.db_path.parent / "factcheck").exists())
 
     def test_check_facts_command_changes_nothing(self, _):
         from rsi_news.cli import main
@@ -161,10 +324,50 @@ class Pipeline(unittest.TestCase):
         path = run(self.cfg, PipelineLLM())
         before = path.read_bytes(), list(map(tuple, Store(self.cfg.db_path).db.execute("SELECT * FROM items")))
         with mock.patch("rsi_news.cli.make_llm", return_value=PipelineLLM()), mock.patch("builtins.print") as p:
-            self.assertEqual(main(["-c", str(self.cfg.brief_dir.parent / "config.toml"), "check-facts"]), 0)
-        self.assertIn("改正", " ".join(str(c.args[0]) for c in p.mock_calls if c.args))
+            self.assertEqual(main(["-c", self.cfg_path, "check-facts", "--runs", "2"]), 0)
+        shown = "\n".join(str(c.args[0]) for c in p.mock_calls if c.args)
+        self.assertIn("存疑  2. Gardening tips\n      “园艺”：原文说的是植物（原文：Gardening tips）", shown)
+        self.assertIn("各条被判存疑的遍数：第 2 条 2/2", shown)
+        self.assertIn("改写  - （模拟）趋势判断", shown)
+        self.assertIn("改写为：- 改写后的趋势判断，足够长的一句话。", shown)
         after = path.read_bytes(), list(map(tuple, Store(self.cfg.db_path).db.execute("SELECT * FROM items")))
         self.assertEqual(before, after)
+        logs = list((self.cfg.db_path.parent / "factcheck").glob("check-facts-*.jsonl"))
+        self.assertEqual(len(logs), 1)
+        self.assertEqual([json.loads(s)["run"] for s in logs[0].read_text(encoding="utf-8").splitlines()], [1] * 3 + [2] * 3 + [1])
+
+    def test_check_facts_without_a_brief_creates_nothing(self, _):
+        from rsi_news.cli import main
+        with mock.patch("builtins.print"):
+            self.assertEqual(main(["-c", self.cfg_path, "check-facts"]), 1)
+        self.assertFalse(self.cfg.db_path.exists())
+
+
+class Backend(unittest.TestCase):
+    def test_describe_reports_model_settings_and_survives_a_dead_server(self):
+        import http.server
+        import threading
+        from rsi_news.llm import OllamaLLM
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def reply(self):
+                body = {"/api/show": {"details": {"quantization_level": "Q4_K_M"}, "parameters": "top_k 20",
+                                      "model_info": {"general.name": "q", "tokens": ["a", "b"]}},
+                        "/api/version": {"version": "9.9"}}[self.path]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+            do_GET = do_POST = reply
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        d = OllamaLLM(f"http://127.0.0.1:{srv.server_port}/", "m").describe()
+        self.assertEqual((d["details"]["quantization_level"], d["parameters"], d["info"], d["version"]),
+                         ("Q4_K_M", "top_k 20", {"general.name": "q"}, "9.9"))
+        self.assertIn("error", OllamaLLM("http://127.0.0.1:9", "m").describe())
 
 
 if __name__ == "__main__":

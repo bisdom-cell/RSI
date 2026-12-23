@@ -20,6 +20,7 @@ class Item:
     key: str = ""            # 规范化 URL，去重主键
     id: int | None = None
     summary: str = ""
-    check: str = ""            # 事实核对：空=没问题或没核对，fixed=已改正，withdrawn=已撤下
+    check: str = ""            # 事实核对：空=没发现硬矛盾或没核对，doubt=存疑
+    check_note: str = ""       # 存疑时写进简报的疑点
     relevance: float = 0.0     # 0-5，模型给出
     score: float = 0.0         # 排序分 = relevance * weight * 时效

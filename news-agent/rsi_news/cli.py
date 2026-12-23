@@ -33,17 +33,25 @@ def check_fulltext(cfg, urls: list[str]) -> int:
     return 0
 
 
-def check_facts(cfg, brief: int | None) -> int:
-    """拿已生成的简报重新核对一遍，只显示结果。"""
-    from .factcheck import check_items, check_overview
+def check_facts(cfg, brief: int | None, runs: int = 1) -> int:
+    """把已生成的简报重新对照原文核对。只显示结果并写核对记录，不改简报和数据库。"""
+    import time
+    from collections import Counter
+    from dataclasses import replace
+    from datetime import datetime
+    from .factcheck import check_items, check_overview, recorder
     from .llm import preflight
     from .models import Item
+    from .pipeline import THIN
     logging.getLogger("rsi_news").setLevel(logging.ERROR)
+    if not cfg.db_path.exists():
+        print("库里还没有简报，先运行一次 run。")
+        return 1
     store = Store(cfg.db_path)
     bid = brief or store.latest_brief_id()
     row = store.db.execute("SELECT path FROM briefs WHERE id=?", (bid,)).fetchone()
     if row is None:
-        print("没有这份简报")
+        print("没有这份简报。")
         return 1
     items = [Item(r["source"], r["title"], r["url"], None, r["content"] or "", summary=r["summary"] or "")
              for r in store.db.execute("""SELECT i.* FROM brief_items b JOIN items i ON i.id=b.item_id
@@ -54,24 +62,41 @@ def check_facts(cfg, brief: int | None) -> int:
     except LLMUnavailable as e:
         print(f"[提示] {e}")
         return 2
-    print(f"核对简报 #{bid}：{row['path']}\n")
-    for n, it in enumerate(items, 1):
-        old = it.summary
-        res = check_items([it], llm, cfg.fulltext_chars)
-        state = "没核对成" if res.failed else {"fixed": "改正", "withdrawn": "撤下"}.get(it.check, "通过")
-        print(f"{n}. {state}  {it.title[:60]}", flush=True)
-        if it.check:
-            print(f"   问题：{res.issues[0]}\n   原摘要：{old}\n   改后：{it.summary}")
-    path = Path(row["path"])
-    if path.exists():
+    path = cfg.brief_dir / Path(row["path"]).name     # 只取文件名：目录搬过家也能找到
+    out = cfg.db_path.parent / "factcheck" / f"check-facts-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    print(f"核对简报 #{bid}（{path.name}）。只显示结果、写核对记录，不改简报和数据库。")
+    start, hits, marked = time.time(), Counter(), items
+    if hasattr(llm, "describe"):
+        recorder(out, brief=bid)({"kind": "backend", "model": llm.name, **llm.describe()})
+
+    def show(label: str, res) -> None:
+        state = "没核对成" if res.failed else "改写" if res.fixed else "存疑" if res.doubted else "通过"
+        print(f"{state}  {label}", flush=True)
+        for _, i in res.issues:
+            print(f"      {'' if i.hard else '（只记录）'}{i.text}" + (f"（原文：{i.quote}）" if i.quote else ""))
+
+    for run in range(1, runs + 1):
+        print(f"\n第 {run} 遍，共 {runs} 遍：" if runs > 1 else "")
+        record, batch = recorder(out, brief=bid, run=run), [replace(it) for it in items]
+        for n, it in enumerate(batch, 1):
+            res = check_items([it], llm, cfg.fulltext_chars, THIN, record)
+            hits[n] += bool(res.doubted)
+            show(f"{n}. {it.title[:60]}", res)
+        if run == 1:
+            marked = batch
+    if runs > 1:
+        print("\n各条被判存疑的遍数：" + ("，".join(f"第 {n} 条 {k}/{runs}" for n, k in sorted(hits.items()) if k) or "没有"))
+    if path.is_file():
         body = path.read_text(encoding="utf-8").partition("## 今日要点与趋势")[2].partition("\n## ")[0]
-        new, res = check_overview(body, items, llm)
-        print("\n总览：" + res.line())
-        for s in res.issues:
-            print(" - " + s)
-        if res.issues:
-            print("改后：\n" + new.strip())
-    print("\n只显示结果，没有改动简报和数据库。")
+        print("\n总览（对照的是简报里的摘要；被判存疑的条目只算标题）：")
+        for line in filter(None, map(str.strip, body.splitlines())):
+            new, res = check_overview(line, marked, llm, recorder(out, brief=bid, run=1))
+            if res.checked or res.failed:
+                show(line[:60], res)
+                if res.fixed:
+                    print(f"      改写为：{new}")
+    secs = int(time.time() - start)
+    print(f"\n用时 {secs // 60} 分 {secs % 60} 秒。核对记录：{out}")
     return 0
 
 
@@ -86,8 +111,9 @@ def main(argv: list[str] | None = None) -> int:
     ck = sub.add_parser("check-fulltext", help="试抓缺正文的条目并显示结果，不调模型、不写数据库")
     ck.add_argument("url", nargs="*", help="只试这几个链接；不填则从各来源里找缺正文的条目")
 
-    cf = sub.add_parser("check-facts", help="把已生成的简报重新对照原文核对一遍，只显示结果")
+    cf = sub.add_parser("check-facts", help="把已生成的简报重新对照原文核对，只显示结果，不改简报")
     cf.add_argument("--brief", type=int, help="简报编号，默认最新")
+    cf.add_argument("--runs", type=int, default=1, help="重复核对几遍，用来看判断稳不稳定")
 
     f = sub.add_parser("feedback", help="给简报或某一条打分（1-5）")
     f.add_argument("--rating", type=int, required=True, choices=range(1, 6))
@@ -128,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         return check_fulltext(cfg, a.url)
 
     if a.cmd == "check-facts":
-        return check_facts(cfg, a.brief)
+        return check_facts(cfg, a.brief, max(1, a.runs))
 
     if a.cmd == "web":
         from .web import serve

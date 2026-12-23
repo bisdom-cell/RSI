@@ -36,7 +36,7 @@ class Config:
     dedup_title_threshold: float = 0.85
     fetch_fulltext: bool = True         # 缺正文的条目抓链接页面补正文
     fulltext_chars: int = 3000          # 补来的正文最多交给模型多少字符
-    fact_check: bool = True             # 摘要和总览逐条对照原文核对，改不好的撤下
+    fact_check: bool = True             # 摘要逐条对照原文核对，有硬矛盾的标“核对存疑”
     self_critique: bool = True
     notify: bool = True
     open_brief: bool = False

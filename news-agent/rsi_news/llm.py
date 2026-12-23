@@ -14,7 +14,7 @@ JSON_TIMEOUT = 60
 class LLM(Protocol):
     name: str
     def chat(self, system: str, user: str, json_mode: bool = False,
-             max_tokens: int = JSON_MAX_TOKENS) -> str: ...
+             max_tokens: int = JSON_MAX_TOKENS, schema: dict | None = None) -> str: ...
 
 
 class LLMUnavailable(RuntimeError):
@@ -44,7 +44,7 @@ class OllamaLLM:
         self.name = f"ollama:{model}"
 
     def chat(self, system: str, user: str, json_mode: bool = False,
-             max_tokens: int = JSON_MAX_TOKENS) -> str:
+             max_tokens: int = JSON_MAX_TOKENS, schema: dict | None = None) -> str:
         body = {
             "model": self.model, "stream": False,
             "messages": [{"role": "system", "content": system},
@@ -53,7 +53,8 @@ class OllamaLLM:
         }
         timeout = self.timeout
         if json_mode:
-            body["format"] = "json"
+            # 给了 JSON Schema 就按它约束输出：字段不会漏，枚举值不会写歪
+            body["format"] = schema or "json"
             # 单条摘要/评分输出很短：限制 token 数和等待时间，防止模型偶发陷入重复生成卡几分钟
             body["options"]["num_predict"] = max_tokens
             timeout = min(timeout, JSON_TIMEOUT * max(1, max_tokens / JSON_MAX_TOKENS))
@@ -66,6 +67,24 @@ class OllamaLLM:
         return _THINK.sub("", out["message"]["content"]).strip()
 
 
+    def describe(self) -> dict:
+        """模型的量化方式和默认生成参数。同一个模型在两台机器上判断不一样时，靠它排查。"""
+        base, out = self.url[:-len("/api/chat")], {}
+        try:
+            req = urllib.request.Request(base + "/api/show", data=json.dumps({"model": self.model}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                d = json.loads(r.read())
+            out = {"details": d.get("details"), "parameters": d.get("parameters"),
+                   "template": str(d.get("template") or "")[:3000],
+                   "info": {k: v for k, v in (d.get("model_info") or {}).items() if isinstance(v, (int, float, str, bool))}}
+            with urllib.request.urlopen(base + "/api/version", timeout=10) as r:
+                out["version"] = json.loads(r.read()).get("version")
+        except Exception as e:      # 只是辅助信息，拿不到不影响核对
+            out["error"] = str(e)
+        return out
+
+
 class OpenAICompatLLM:
     """OpenAI 兼容接口（LM Studio、vllm-metal、mlx_lm.server、llama.cpp server 等本地服务）。"""
     def __init__(self, base_url: str, model: str, temperature: float = 0.2,
@@ -75,7 +94,8 @@ class OpenAICompatLLM:
         self.name = f"openai:{model}"
 
     def chat(self, system: str, user: str, json_mode: bool = False,
-             max_tokens: int = JSON_MAX_TOKENS) -> str:
+             max_tokens: int = JSON_MAX_TOKENS, schema: dict | None = None) -> str:
+        # schema 在这里不用：各家兼容服务对 json_schema 的支持不一，调用方要能容忍缺字段
         body = {"model": self.model, "temperature": self.temperature,
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": user}]}
@@ -96,7 +116,7 @@ class FakeLLM:
     name = "fake"
 
     def chat(self, system: str, user: str, json_mode: bool = False,
-             max_tokens: int = JSON_MAX_TOKENS) -> str:
+             max_tokens: int = JSON_MAX_TOKENS, schema: dict | None = None) -> str:
         if "TASK:item" in system:
             title = re.search(r"标题：(.*)", user)
             t = title.group(1) if title else ""
