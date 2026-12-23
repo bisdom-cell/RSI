@@ -33,6 +33,48 @@ def check_fulltext(cfg, urls: list[str]) -> int:
     return 0
 
 
+def check_facts(cfg, brief: int | None) -> int:
+    """拿已生成的简报重新核对一遍，只显示结果。"""
+    from .factcheck import check_items, check_overview
+    from .llm import preflight
+    from .models import Item
+    logging.getLogger("rsi_news").setLevel(logging.ERROR)
+    store = Store(cfg.db_path)
+    bid = brief or store.latest_brief_id()
+    row = store.db.execute("SELECT path FROM briefs WHERE id=?", (bid,)).fetchone()
+    if row is None:
+        print("没有这份简报")
+        return 1
+    items = [Item(r["source"], r["title"], r["url"], None, r["content"] or "", summary=r["summary"] or "")
+             for r in store.db.execute("""SELECT i.* FROM brief_items b JOIN items i ON i.id=b.item_id
+                                          WHERE b.brief_id=? ORDER BY b.rank""", (bid,))]
+    llm = make_llm(cfg.llm)
+    try:
+        preflight(llm)
+    except LLMUnavailable as e:
+        print(f"[提示] {e}")
+        return 2
+    print(f"核对简报 #{bid}：{row['path']}\n")
+    for n, it in enumerate(items, 1):
+        old = it.summary
+        res = check_items([it], llm, cfg.fulltext_chars)
+        state = "没核对成" if res.failed else {"fixed": "改正", "withdrawn": "撤下"}.get(it.check, "通过")
+        print(f"{n}. {state}  {it.title[:60]}", flush=True)
+        if it.check:
+            print(f"   问题：{res.issues[0]}\n   原摘要：{old}\n   改后：{it.summary}")
+    path = Path(row["path"])
+    if path.exists():
+        body = path.read_text(encoding="utf-8").partition("## 今日要点与趋势")[2].partition("\n## ")[0]
+        new, res = check_overview(body, items, llm)
+        print("\n总览：" + res.line())
+        for s in res.issues:
+            print(" - " + s)
+        if res.issues:
+            print("改后：\n" + new.strip())
+    print("\n只显示结果，没有改动简报和数据库。")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rsi-news", description="RSI 数字人 · 资讯收集智能体")
     ap.add_argument("-c", "--config", default="config.toml")
@@ -43,6 +85,9 @@ def main(argv: list[str] | None = None) -> int:
 
     ck = sub.add_parser("check-fulltext", help="试抓缺正文的条目并显示结果，不调模型、不写数据库")
     ck.add_argument("url", nargs="*", help="只试这几个链接；不填则从各来源里找缺正文的条目")
+
+    cf = sub.add_parser("check-facts", help="把已生成的简报重新对照原文核对一遍，只显示结果")
+    cf.add_argument("--brief", type=int, help="简报编号，默认最新")
 
     f = sub.add_parser("feedback", help="给简报或某一条打分（1-5）")
     f.add_argument("--rating", type=int, required=True, choices=range(1, 6))
@@ -81,6 +126,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "check-fulltext":
         return check_fulltext(cfg, a.url)
+
+    if a.cmd == "check-facts":
+        return check_facts(cfg, a.brief)
 
     if a.cmd == "web":
         from .web import serve

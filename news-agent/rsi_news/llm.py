@@ -13,7 +13,8 @@ JSON_TIMEOUT = 60
 
 class LLM(Protocol):
     name: str
-    def chat(self, system: str, user: str, json_mode: bool = False) -> str: ...
+    def chat(self, system: str, user: str, json_mode: bool = False,
+             max_tokens: int = JSON_MAX_TOKENS) -> str: ...
 
 
 class LLMUnavailable(RuntimeError):
@@ -42,7 +43,8 @@ class OllamaLLM:
         self.model, self.temperature, self.timeout, self.think = model, temperature, timeout, think
         self.name = f"ollama:{model}"
 
-    def chat(self, system: str, user: str, json_mode: bool = False) -> str:
+    def chat(self, system: str, user: str, json_mode: bool = False,
+             max_tokens: int = JSON_MAX_TOKENS) -> str:
         body = {
             "model": self.model, "stream": False,
             "messages": [{"role": "system", "content": system},
@@ -53,8 +55,8 @@ class OllamaLLM:
         if json_mode:
             body["format"] = "json"
             # 单条摘要/评分输出很短：限制 token 数和等待时间，防止模型偶发陷入重复生成卡几分钟
-            body["options"]["num_predict"] = JSON_MAX_TOKENS
-            timeout = min(timeout, JSON_TIMEOUT)
+            body["options"]["num_predict"] = max_tokens
+            timeout = min(timeout, JSON_TIMEOUT * max(1, max_tokens / JSON_MAX_TOKENS))
         if self.think is not None:
             body["think"] = self.think
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(),
@@ -72,15 +74,16 @@ class OpenAICompatLLM:
         self.model, self.temperature, self.timeout, self.key = model, temperature, timeout, api_key
         self.name = f"openai:{model}"
 
-    def chat(self, system: str, user: str, json_mode: bool = False) -> str:
+    def chat(self, system: str, user: str, json_mode: bool = False,
+             max_tokens: int = JSON_MAX_TOKENS) -> str:
         body = {"model": self.model, "temperature": self.temperature,
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": user}]}
         timeout = self.timeout
         if json_mode:
             body["response_format"] = {"type": "json_object"}
-            body["max_tokens"] = JSON_MAX_TOKENS
-            timeout = min(timeout, JSON_TIMEOUT)
+            body["max_tokens"] = max_tokens
+            timeout = min(timeout, JSON_TIMEOUT * max(1, max_tokens / JSON_MAX_TOKENS))
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers={
             "Content-Type": "application/json", "Authorization": f"Bearer {self.key}"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -92,7 +95,8 @@ class FakeLLM:
     """不调用模型：用确定性规则返回结果，让整条流水线可离线跑通。"""
     name = "fake"
 
-    def chat(self, system: str, user: str, json_mode: bool = False) -> str:
+    def chat(self, system: str, user: str, json_mode: bool = False,
+             max_tokens: int = JSON_MAX_TOKENS) -> str:
         if "TASK:item" in system:
             title = re.search(r"标题：(.*)", user)
             t = title.group(1) if title else ""
@@ -107,6 +111,8 @@ class FakeLLM:
                                "rationale": "模拟改写"}, ensure_ascii=False)
         if "TASK:judge" in system:
             return json.dumps({"faithful": 5 if "模拟严格摘要" in user else 3, "issue": ""}, ensure_ascii=False)
+        if "TASK:factcheck" in system or "TASK:linecheck" in system:
+            return '{"claims": []}'
         if "TASK:critique" in system:
             return json.dumps({"coverage": 3, "relevance": 3, "accuracy": 3, "readability": 3,
                                "notes": "模拟自评"}, ensure_ascii=False)

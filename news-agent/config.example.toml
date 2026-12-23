@@ -23,6 +23,7 @@ top_k_papers = 5              # 简报里"论文精选"的条数（arXiv 单独�
 dedup_title_threshold = 0.85  # 标题相似度阈值（字符三元组 Jaccard）
 fetch_fulltext = true         # 只有标题或摘要很短的条目，抓链接页面补正文；抓不到就仍按“仅据标题”处理
 fulltext_chars = 3000         # 补来的正文最多交给模型多少字符
+fact_check = true             # 入选条目和总览逐条对照原文核对，写错的改正，改不好的撤下
 self_critique = true          # 生成简报后让模型自评一次，写入数据库
 notify = true                 # macOS：生成后弹系统通知
 open_brief = false            # macOS：生成后自动用默认程序打开简报

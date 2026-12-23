@@ -36,6 +36,7 @@ class Config:
     dedup_title_threshold: float = 0.85
     fetch_fulltext: bool = True         # 缺正文的条目抓链接页面补正文
     fulltext_chars: int = 3000          # 补来的正文最多交给模型多少字符
+    fact_check: bool = True             # 摘要和总览逐条对照原文核对，改不好的撤下
     self_critique: bool = True
     notify: bool = True
     open_brief: bool = False
@@ -66,6 +67,7 @@ def load_config(path: str | Path) -> Config:
         dedup_title_threshold=float(pipe.get("dedup_title_threshold", 0.85)),
         fetch_fulltext=bool(pipe.get("fetch_fulltext", True)),
         fulltext_chars=int(pipe.get("fulltext_chars", 3000)),
+        fact_check=bool(pipe.get("fact_check", True)),
         self_critique=bool(pipe.get("self_critique", True)),
         notify=bool(pipe.get("notify", True)),
         open_brief=bool(pipe.get("open_brief", False)),

@@ -177,6 +177,23 @@ python3 -m rsi_news check-fulltext https://example.com/some-post
 
 `check-fulltext` 只抓取并显示结果，不调模型、不写数据库。在 `config.toml` 的 `[pipeline]` 里写 `fetch_fulltext = false` 可关闭。
 
+## 四之五、事实核对
+
+摘要写完、入选条目定下来之后，逐条拿回原文核对，再写总览；总览写完，再逐句对照条目摘要核对。原来的自评只看得到简报，看不到原文，查不出“通顺但写错”的句子。
+
+- 模型把摘要拆成几个说法，每个都要抄出原文依据，再判断状态（已发生还是计划）、主体、数字、比较方向是否一致。
+- 程序另外查两件事：摘要里的数字原文有没有，标题里的金额和比例有没有漏掉。
+- 发现问题就改写并重新核对，最多两轮；还不过就撤下摘要，只留标题。总览里改不好的句子直接删掉。
+- 简报开头写明核对、改正、撤下各多少处，改过的条目在来源一行注明。问题清单记进 `self_evals`，`improve` 改写摘要提示词时会参考。
+- 核对提示词写死在 `factcheck.py`，和评审提示词一样属于固定内核。
+- 局限：核对的和写摘要的是同一个本地模型，仍会漏判或误判。总览只对照条目摘要，不直接对照原文。
+
+```bash
+python3 -m rsi_news check-facts
+```
+
+`check-facts` 把最新一份简报重新核对一遍，只显示结果，不改简报和数据库；加 `--brief 编号` 看以前的。在 `config.toml` 的 `[pipeline]` 里写 `fact_check = false` 可关闭。
+
 ## 五、结构
 
 ```
@@ -186,7 +203,8 @@ rsi_news/
   dedup.py     规范化 URL（去 utm、统一 arXiv 版本号）+ 标题三元组相似度，跨 14 天去重
   llm.py       Ollama /api/chat 客户端；FakeLLM 用于离线测试
   prompts.py   全部提示词，带 PROMPT_VERSION（自我改进时最先改的就是这里）
-  pipeline.py  抓取 → 去重 → 粗排 → 补正文 → 模型摘要打分 → 精排 → 要点与趋势 → 简报 → 自评
+  pipeline.py  抓取 → 去重 → 粗排 → 补正文 → 模型摘要打分 → 精排 → 事实核对 → 要点与趋势 → 简报 → 自评
+  factcheck.py 摘要和总览的事实核对、改写与撤下（提示词属固定内核）
   evaluate.py  自我评估接口：人类反馈、模型自评、统计、建议、JSONL 导出
   shadow.py    本地模型对 Doubao 的影子对比评测：只读快照 openclaw 缓存、补跑、确定性对比
   collect.py   接替 openclaw 四个采集任务（影子模式）；提示词在 collect_prompts.py，对齐度核对在 alignment.py

@@ -81,7 +81,7 @@ class T(unittest.TestCase):
         self.assertLess(text.index("agent framework"), text.index("Gardening"))
 
         store = Store(self.cfg.db_path)
-        self.assertEqual(store.db.execute("SELECT count(*) FROM self_evals").fetchone()[0], 1)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM self_evals WHERE evaluator LIKE 'llm:%'").fetchone()[0], 1)
 
         ev = Evaluator(store)
         ev.record_feedback(4, comment="不错")
